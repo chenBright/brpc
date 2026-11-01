@@ -47,6 +47,13 @@ public:
     // only the first call will take effect.
     void MarkAsBroken();
 
+    // Whether this node is currently isolated(broken). Recovery from the
+    // broken state is driven by health-checking(via Reset()), never by
+    // OnCallEnd(), which keeps returning false while broken.
+    bool broken() const {
+        return _broken.load(butil::memory_order_relaxed);
+    }
+
     // Number of times marked as broken
     int isolated_times() const {
         return _isolated_times.load(butil::memory_order_relaxed);

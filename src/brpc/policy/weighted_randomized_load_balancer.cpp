@@ -127,23 +127,49 @@ int WeightedRandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* 
         return ENODATA;
     }
 
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    // Both traversals select a healthy non-excluded peer immediately and
+    // otherwise remember the first candidate in each fallback tier.
+    auto try_select = [&](SocketId id) {
+        int rc = Socket::AddressFailedAsWell(id, &ptr);
+        if (rc == -1 || ptr->IsLogOff()) {
+            return false;
+        }
+
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                // An available server is found.
+                *out->ptr = std::move(ptr);
+                return true;
+            }
+            if (excluded_ptr == nullptr) {
+                ptr->ReAddress(&excluded_ptr);
+            }
+        } else if (excluded_ptr == nullptr && panic_ptr == nullptr) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                ptr->ReAddress(&panic_ptr);
+            } else if (excluded_panic_ptr == nullptr) {
+                ptr->ReAddress(&excluded_panic_ptr);
+            }
+        }
+        return false;
+    };
     butil::FlatSet<SocketId> random_traversed;
     uint64_t weight_sum = s->weight_sum;
     for (size_t i = 0; i < n; ++i) {
         uint64_t random_weight = butil::fast_rand_less_than(weight_sum);
-        // current_weight_sum is an inclusive prefix sum, so random_weight belongs
+        // `current_weight_sum` is an inclusive prefix sum, so random_weight belongs
         // to the first server whose prefix sum is strictly greater than it.
         const Server random_server(0, 0, random_weight);
         const auto& server =
             std::upper_bound(s->server_list.begin(), s->server_list.end(),
                              random_server, server_compare);
         const SocketId id = server->id;
-        if (ExcludedServers::IsExcluded(in.excluded, id)) {
-            continue;
-        }
         random_traversed.insert(id);
-        if (IsServerAvailable(id, out->ptr)) {
-            // An available server is found.
+        if (try_select(id)) {
             return 0;
         }
     }
@@ -155,22 +181,30 @@ int WeightedRandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* 
         for (size_t i = 0; i < n; ++i) {
             offset = (offset + stride) % n;
             SocketId id = s->server_list[offset].id;
-            if (nullptr != random_traversed.seek(id)) {
+            if (random_traversed.seek(id) != nullptr) {
                 continue;
             }
-            if (IsServerAvailable(id, out->ptr)) {
-                if (!ExcludedServers::IsExcluded(in.excluded, id)) {
-                    // Prioritize servers that are not excluded.
-                    return 0;
-                }
+            if (try_select(id)) {
+                return 0;
             }
         }
     }
 
-    // Returns EHOSTDOWN, if no available server is found
-    // after traversing the whole server list.
-    // Otherwise, returns 0 with a available excluded server.
-    return nullptr == out->ptr ? EHOSTDOWN : 0;
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        *out->ptr = std::move(excluded_ptr);
+        return 0;
+    }
+    if (panic_ptr != nullptr) {
+        *out->ptr = std::move(panic_ptr);
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        *out->ptr = std::move(excluded_panic_ptr);
+        return 0;
+    }
+    // All servers are log off.
+    return EHOSTDOWN;
 }
 
 LoadBalancer* WeightedRandomizedLoadBalancer::New(

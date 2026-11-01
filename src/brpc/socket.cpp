@@ -27,12 +27,14 @@
 #endif
 #include <netinet/tcp.h>                         // getsockopt
 #include <gflags/gflags.h>
+#include "bthread/condition_variable.h"          // bthread_cond_wait
 #include "bthread/unstable.h"                    // bthread_timer_del
 #include "butil/fd_utility.h"                     // make_non_blocking
 #include "butil/fd_guard.h"                       // fd_guard
 #include "butil/time.h"                           // cpuwide_time_us
 #include "butil/object_pool.h"                    // get_object
 #include "butil/logging.h"                        // CHECK
+#include "butil/intrusive_ptr.hpp"                // butil::intrusive_ptr
 #include "butil/macros.h"
 #include "butil/class_name.h"                     // butil::class_name
 #include "butil/memory/scope_guard.h"
@@ -130,7 +132,7 @@ public:
     void ReturnSocket(Socket* sock);
     
     // Get all pooled sockets inside.
-    void ListSockets(std::vector<SocketId>* list, size_t max_count);
+    void ListSockets(std::vector<SocketId>* out, size_t max_count);
     
 private:
     // options used to create this instance
@@ -168,6 +170,120 @@ struct ExtendedSocketStat : public SocketStat {
     }
 };
 
+SocketFeedback::SocketFeedback() : _state(kEpochStep) {
+    CHECK_EQ(0, bthread_mutex_init(&_drain_mutex, nullptr));
+    CHECK_EQ(0, bthread_cond_init(&_drain_cond, nullptr));
+}
+
+SocketFeedback::~SocketFeedback() {
+    CHECK_EQ(0, bthread_cond_destroy(&_drain_cond));
+    CHECK_EQ(0, bthread_mutex_destroy(&_drain_mutex));
+}
+
+uint64_t SocketFeedback::epoch() const {
+    uint64_t state = _state.load(butil::memory_order_acquire);
+    return (state & kClosed) ? 0 : state & kEpochMask;
+}
+
+bool SocketFeedback::TryEnter(uint64_t epoch) {
+    if (epoch == 0) {
+        return false;
+    }
+    // The returned value orders admission against Close(). Checking before
+    // incrementing alone would leave a reset/admission race.
+    uint64_t state = _state.fetch_add(1, butil::memory_order_acquire);
+    CHECK_NE(state & kCountMask, kCountMask);
+    if ((state & (kClosed | kEpochMask)) == epoch) {
+        return true;
+    }
+    Leave();
+    return false;
+}
+
+void SocketFeedback::Leave() {
+    uint64_t state = _state.fetch_sub(1, butil::memory_order_release);
+    if ((state & (kClosed | kCountMask)) == (kClosed | 1)) {
+        NotifyWaiter();
+    }
+}
+
+void SocketFeedback::EnterFailure() {
+    uint64_t state = _state.fetch_add(1, butil::memory_order_acquire);
+    CHECK_NE(state & kCountMask, kCountMask);
+}
+
+void SocketFeedback::Close() {
+    uint64_t state = _state.load(butil::memory_order_relaxed);
+    do {
+        CHECK_NE(state & kEpochMask, kEpochMask);
+    } while (!_state.compare_exchange_weak(
+            state, (state + kEpochStep) | kClosed,
+            butil::memory_order_acq_rel, butil::memory_order_relaxed));
+}
+
+void SocketFeedback::Retire() {
+    _state.fetch_or(kRetired | kClosed, butil::memory_order_acq_rel);
+    NotifyWaiter();
+}
+
+bool SocketFeedback::retired() const {
+    return _state.load(butil::memory_order_acquire) & kRetired;
+}
+
+bool SocketFeedback::drained() const {
+    return (_state.load(butil::memory_order_acquire) & kCountMask) == 0;
+}
+
+bool SocketFeedback::WaitForDrain() {
+    BAIDU_SCOPED_LOCK(_drain_mutex);
+    while (!retired() && !drained()) {
+        if (bthread_cond_wait(&_drain_cond, &_drain_mutex) != 0) {
+            return false;
+        }
+    }
+    return !retired();
+}
+
+uint64_t SocketFeedback::closed_epoch() const {
+    uint64_t state = _state.load(butil::memory_order_acquire);
+    return (state & kClosed) ? state & kEpochMask : 0;
+}
+
+bool SocketFeedback::Open(uint64_t epoch) {
+    // Keep the epoch saved before revival, including across CAS retries.
+    // The caller's !Failed() check does not exclude a subsequent failure:
+    //
+    //   HC thread                         Failure thread
+    //   Revive(); !Failed() == true
+    //                                     SetFailed() -> Close(): E -> E2
+    //                                     schedule the next HC
+    //   Open(E) must fail
+    //
+    // EnterFailure() counts active operations; it does not serialize failures
+    // with Open(). The new state is also closed, so checking kClosed alone
+    // cannot reject this stale recovery. Opening E2 here could make the next
+    // HC see closed_epoch() == 0 and abandon recovery while the socket remains
+    // failed. The saved epoch prevents reopening a newer failure's gate.
+    uint64_t state = _state.load(butil::memory_order_relaxed);
+    for (;;) {
+        if ((state & (kRetired | kClosed | kEpochMask)) != (kClosed | epoch)) {
+            return false;
+        }
+        if (_state.compare_exchange_weak(state, state & ~kClosed,
+                                         butil::memory_order_release,
+                                         butil::memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+void SocketFeedback::NotifyWaiter() {
+    // The predicate is atomic, but notifications must hold the waiter's
+    // mutex so a transition between its check and cond_wait cannot be lost.
+    BAIDU_SCOPED_LOCK(_drain_mutex);
+    bthread_cond_signal(&_drain_cond);
+}
+
 // Shared by main socket and derivative sockets.
 class Socket::SharedPart : public SharedObject {
 public:
@@ -196,18 +312,29 @@ public:
     // For computing stats.
     ExtendedSocketStat* extended_stat;
 
+    // Recoverable health state. Keep new fields and their reset together in
+    // ResetHealthCheckState(). IO sockets reset after references drain; main
+    // agents reset after a successful probe and completion drain.
     CircuitBreaker circuit_breaker;
-
     butil::atomic<uint64_t> recent_error_count;
 
-    explicit SharedPart(SocketId creator_socket_id);
-    ~SharedPart();
+    // Immutable creator mode; sub-sockets share this state but do not close it
+    // when their own connection fails. Epochs and permanent retirement belong
+    // to the shared lifetime and must survive ResetHealthCheckState().
+    bool main_socket_mode;
+    // Only routing agents need completion admission and its two butexes.
+    const std::unique_ptr<SocketFeedback> feedback;
+
+    SharedPart(SocketId creator_socket_id, bool main_mode);
+    ~SharedPart() override;
+
+    void ResetHealthCheckState();
 
     // Call this method every second (roughly)
     void UpdateStatsEverySecond(int64_t now_ms);
 };
 
-Socket::SharedPart::SharedPart(SocketId creator_socket_id2)
+Socket::SharedPart::SharedPart(SocketId creator_socket_id2, bool main_mode)
     : socket_pool(nullptr)
     , creator_socket_id(creator_socket_id2)
     , num_continuous_connect_timeouts(0)
@@ -216,13 +343,20 @@ Socket::SharedPart::SharedPart(SocketId creator_socket_id2)
     , out_size(0)
     , out_num_messages(0)
     , extended_stat(nullptr)
-    , recent_error_count(0) {
+    , recent_error_count(0)
+    , main_socket_mode(main_mode)
+    , feedback(main_mode ? new SocketFeedback : nullptr) {
 }
 
 Socket::SharedPart::~SharedPart() {
     delete extended_stat;
     extended_stat = nullptr;
     delete socket_pool.exchange(nullptr, butil::memory_order_relaxed);
+}
+
+void Socket::SharedPart::ResetHealthCheckState() {
+    circuit_breaker.Reset();
+    recent_error_count.store(0, butil::memory_order_relaxed);
 }
 
 void Socket::SharedPart::UpdateStatsEverySecond(int64_t now_ms) {
@@ -447,49 +581,7 @@ static const uint64_t AUTH_FLAG = (1ul << 32);
 
 Socket::Socket(Forbidden f)
     // must be even because Address() relies on evenness of version
-    : VersionedRefWithId<Socket>(f)
-    , _shared_part(nullptr)
-    , _nevent(0)
-    , _keytable_pool(nullptr)
-    , _fd(-1)
-    , _tos(0)
-    , _reset_fd_real_us(-1)
-    , _fd_version(0)
-    , _on_edge_triggered_events(nullptr)
-    , _need_on_edge_trigger(false)
-    , _user(nullptr)
-    , _conn(nullptr)
-    , _preferred_index(-1)
-    , _hc_count(0)
-    , _last_readtime_us(0)
-    , _parsing_context(nullptr)
-    , _parsing_stream_type(InputMessengerProcessor::STREAM_NONE)
-    , _correlation_id(0)
-    , _health_check_interval_s(-1)
-    , _is_hc_related_ref_held(false)
-    , _ninprocess(1)
-    , _auth_flag_error(0)
-    , _auth_id(INVALID_BTHREAD_ID)
-    , _auth_context(nullptr)
-    , _ssl_state(SSL_UNKNOWN)
-    , _ssl_session(nullptr)
-    , _socket_mode(SOCKET_MODE_TCP)
-    , _connection_type_for_progressive_read(CONNECTION_TYPE_UNKNOWN)
-    , _controller_released_socket(false)
-    , _fail_me_at_server_stop(false)
-    , _logoff_flag(false)
-    , _error_code(0)
-    , _pipeline_q(nullptr)
-    , _last_writetime_us(0)
-    , _unwritten_bytes(0)
-    , _epollout_butex(nullptr)
-    , _write_head(nullptr)
-    , _is_write_shutdown(false)
-    , _stream_set(nullptr)
-    , _total_streams_unconsumed_size(0)
-    , _ninflight_app_health_check(0)
-    , _tcp_user_timeout_ms(-1)
-    , _http_request_method(HTTP_METHOD_GET) {
+    : VersionedRefWithId<Socket>(f) {
     CreateVarsOnce();
     pthread_mutex_init(&_id_wait_list_mutex, nullptr);
     _epollout_butex = bthread::butex_create_checked<butil::atomic<int> >();
@@ -707,10 +799,24 @@ void SetSocketBufferOptions(int fd) {
     }
 }
 
+static int NormalizeConnectError(int error_code) {
+    // EINVAL during connection establishment (e.g. connect to 0.0.0.1) must
+    // not be confused with request validation errors. Use a connection error
+    // that RPCs can retry and propagate to the main socket; retain the original
+    // reason in the error text.
+    return error_code == EINVAL ? ECONNREFUSED : error_code;
+}
+
 // SocketId = 32-bit version + 32-bit slot.
 //   version: from version part of _versioned_nref, must be an EVEN number.
 //   slot: designated by ResourcePool.
 int Socket::Create(const SocketOptions& options, SocketId* id) {
+    if (options.main_socket_mode &&
+        (options.fd >= 0 || options.connect_on_create)) {
+        // A main agent must never acquire persistent connection state.
+        errno = EINVAL;
+        return -1;
+    }
     return VersionedRefWithId<Socket>::Create(id, options);
 }
 
@@ -755,7 +861,7 @@ int Socket::OnCreated(const SocketOptions& options) {
     _correlation_id = 0;
     _health_check_interval_s = options.health_check_interval_s;
     _hc_option = options.hc_option;
-    _is_hc_related_ref_held = false;
+    _is_hc_related_ref_held.store(false, butil::memory_order_relaxed);
     _ninprocess.store(1, butil::memory_order_relaxed);
     _auth_flag_error.store(0, butil::memory_order_relaxed);
     const int rc2 = bthread_id_create(&_auth_id, nullptr, nullptr);
@@ -769,12 +875,15 @@ int Socket::OnCreated(const SocketOptions& options) {
     _ssl_state = (options.initial_ssl_ctx == nullptr ? SSL_OFF : SSL_UNKNOWN);
     _ssl_session = nullptr;
     _ssl_ctx = options.initial_ssl_ctx;
+    _connection_type = CONNECTION_TYPE_UNKNOWN;
+    _main_socket_mode = options.main_socket_mode;
     _connection_type_for_progressive_read = CONNECTION_TYPE_UNKNOWN;
     _controller_released_socket.store(false, butil::memory_order_relaxed);
     // Maybe non-zero for RTMP connections.
     _fail_me_at_server_stop = false;
     _logoff_flag.store(false, butil::memory_order_relaxed);
     _error_code = 0;
+    _single_socket_id.store(INVALID_SOCKET_ID, butil::memory_order_relaxed);
     _agent_socket_id.store(INVALID_SOCKET_ID, butil::memory_order_relaxed);
     _total_streams_unconsumed_size.store(0, butil::memory_order_relaxed);
     _ninflight_app_health_check.store(0, butil::memory_order_relaxed);
@@ -817,10 +926,11 @@ int Socket::OnCreated(const SocketOptions& options) {
         fd = DoConnect(options.connect_abstime, nullptr, nullptr);
         if (fd < 0) {
             PLOG(ERROR) << "Fail to connect to " << options.remote_side;
-            int error_code = errno != 0 ? errno : EHOSTDOWN;
-            SetFailed(error_code, "Fail to connect to %s: %s",
+            const int error_code = errno != 0 ? errno : EHOSTDOWN;
+            SetFailed(NormalizeConnectError(error_code), "Fail to connect to %s: %s",
                       butil::endpoint2str(options.remote_side).c_str(),
                       berror(error_code));
+            errno = NormalizeConnectError(error_code);
             return -1;
         }
     }
@@ -900,6 +1010,18 @@ void Socket::BeforeRecycled() {
     delete _stream_set;
     _stream_set = nullptr;
 
+    // Release the additional reference held by the cached single sub-socket.
+    // Symmetric with `_agent_socket_id' below; both caches own exactly one
+    // additional reference to their sub-socket (from Socket::Create) that must
+    // be released here, otherwise the sub-socket leaks when the main socket
+    // recycles.
+    SocketId ssid = _single_socket_id.load(butil::memory_order_relaxed);
+    if (ssid != INVALID_SOCKET_ID) {
+        SocketUniquePtr ptr;
+        if (Address(ssid, &ptr) == 0) {
+            ptr->ReleaseAdditionalReference();
+        }
+    }
     const SocketId asid = _agent_socket_id.load(butil::memory_order_relaxed);
     if (asid != INVALID_SOCKET_ID) {
         SocketUniquePtr ptr;
@@ -907,10 +1029,17 @@ void Socket::BeforeRecycled() {
             ptr->ReleaseAdditionalReference();
         }
     }
+    // ResourcePool reuses slots without re-running the constructor. Clear the
+    // mode after callbacks and cached sockets have finished using it, so an
+    // early OnCreated failure cannot inherit the previous main-agent lifecycle.
+    _main_socket_mode = false;
     g_vars->nsocket << -1;
 }
 
 void Socket::OnFailed(int error_code, const std::string& error_text) {
+    if (_main_socket_mode) {
+        GetOrNewSharedPart()->feedback->Close();
+    }
     // Update _error_text
     pthread_mutex_lock(&_id_wait_list_mutex);
     _error_code = error_code;
@@ -920,7 +1049,7 @@ void Socket::OnFailed(int error_code, const std::string& error_text) {
     // Do health-checking even if we're not connected before, needed
     // by Channel to revive never-connected socket when server side
     // comes online.
-    if (HCEnabled()) {
+    if (HCEnabled() && !IsMainSocketRetired()) {
         GetOrNewSharedPart()->circuit_breaker.MarkAsBroken();
         StartHealthCheck(id(), GetOrNewSharedPart()->circuit_breaker.isolation_duration_ms());
     }
@@ -970,19 +1099,52 @@ std::string Socket::OnDescription() const {
 
 void Socket::HoldHCRelatedRef() {
     if (_health_check_interval_s > 0) {
-        _is_hc_related_ref_held = true;
         AddReference();
+        // Publish HC ownership after acquiring the reference.
+        _is_hc_related_ref_held.store(true, butil::memory_order_release);
     }
 }
 
 void Socket::ReleaseHCRelatedReference() {
     if (_health_check_interval_s > 0) {
-        _is_hc_related_ref_held = false;
-        Dereference();
+        if (_main_socket_mode) {
+            GetOrNewSharedPart()->feedback->Retire();
+            _logoff_flag.store(true, butil::memory_order_relaxed);
+        }
+        if (_is_hc_related_ref_held.exchange(false, butil::memory_order_acq_rel)) {
+            Dereference();
+        }
     }
 }
 
+int Socket::ReleaseAdditionalReference() {
+    if (_main_socket_mode) {
+        // Stop routing and feedback before releasing ownership. The base
+        // reference state independently prevents revival after removal.
+        GetOrNewSharedPart()->feedback->Retire();
+        _logoff_flag.store(true, butil::memory_order_relaxed);
+    }
+    return VersionedRefWithId<Socket>::ReleaseAdditionalReference();
+}
+
+bool Socket::IsMainSocketRetired() const {
+    if (!_main_socket_mode) {
+        return false;
+    }
+    SharedPart* sp = GetSharedPart();
+    return sp != nullptr && sp->feedback != nullptr && sp->feedback->retired();
+}
+
 int Socket::WaitAndReset(int32_t expected_nref) {
+    if (_main_socket_mode) {
+        // A pure routing agent has no connection state to reset. Panic can
+        // address it while failed, and /connections can observe it as well.
+        // Keep derivation configuration and unused IO/authentication fields
+        // unchanged. The shared breaker is reset only at successful revival,
+        // after completion operations (not RPC lifetimes) have drained.
+        return Failed() && HCEnabled() &&
+               !GetOrNewSharedPart()->feedback->retired() ? 0 : -1;
+    }
     const uint32_t id_ver = VersionOfVRefId(id());
     uint64_t vref;
     // Wait until nref == expected_nref.
@@ -992,6 +1154,12 @@ int Socket::WaitAndReset(int32_t expected_nref) {
         vref = versioned_ref();
         if (VersionOfVRef(vref) != id_ver + 1) {
             LOG(WARNING) << "SocketId=" << id() << " is already alive or recycled";
+            return -1;
+        }
+        // No need to do health checking.
+        if (!_is_hc_related_ref_held.load(butil::memory_order_acquire)) {
+            RPC_VLOG << "Nobody holds a health-checking-related reference"
+                     << " for SocketId=" << id();
             return -1;
         }
         if (NRefOfVRef(vref) > expected_nref) {
@@ -1004,14 +1172,6 @@ int Socket::WaitAndReset(int32_t expected_nref) {
                      << " was abandoned during health checking";
             return -1;
         } else {
-            // nobody holds a health-checking-related reference,
-            // so no need to do health checking.
-            if (!_is_hc_related_ref_held) {
-                RPC_VLOG << "Nobody holds a health-checking-related reference"
-                         << " for SocketId=" << id();
-                return -1;
-            }
-
             break;
         }
     }
@@ -1029,7 +1189,6 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     }
     _transport->Reset(expected_nref);
 
-    // Clear the runtime endpoint, keeping the configured binding intact.
     _local_side = butil::EndPoint();
     if (_ssl_session) {
         SSL_free(_ssl_session);
@@ -1057,7 +1216,6 @@ int Socket::WaitAndReset(int32_t expected_nref) {
     const int64_t cpuwide_now = butil::cpuwide_time_us();
     _last_readtime_us.store(cpuwide_now, butil::memory_order_relaxed);
     _last_writetime_us.store(cpuwide_now, butil::memory_order_relaxed);
-    _logoff_flag.store(false, butil::memory_order_relaxed);
     {
         BAIDU_SCOPED_LOCK(_pipeline_mutex);
         if (_pipeline_q) {
@@ -1065,12 +1223,66 @@ int Socket::WaitAndReset(int32_t expected_nref) {
         }
     }
 
-    SharedPart* sp = GetSharedPart();
-    if (sp) {
-        sp->circuit_breaker.Reset();
-        sp->recent_error_count.store(0, butil::memory_order_relaxed);
-    }
+    ResetHealthCheckState();
     return 0;
+}
+
+void Socket::ResetHealthCheckState() {
+    _logoff_flag.store(false, butil::memory_order_relaxed);
+    SharedPart* sp = GetSharedPart();
+    if (sp != nullptr) {
+        sp->ResetHealthCheckState();
+    }
+}
+
+void Socket::ResetMainSocketForRevive() {
+    // The probe succeeded and admitted completions have drained. Reset only
+    // health state: panic callers may still read the agent's configuration,
+    // and permanent retirement must continue to prevent routing.
+    ResetHealthCheckState();
+    _hc_count.store(0, butil::memory_order_relaxed);
+}
+
+bool Socket::Revive(int32_t at_least_nref) {
+    if (_main_socket_mode) {
+        return ReviveMainSocket(at_least_nref);
+    }
+    VersionedRefWithId<Socket>::Revive(at_least_nref);
+    _hc_count.store(0, butil::memory_order_relaxed);
+    return !Failed();
+}
+
+bool Socket::ReviveMainSocket(int32_t at_least_nref) {
+    SharedPart* sp = GetOrNewSharedPart();
+    uint64_t epoch = sp->feedback->closed_epoch();
+    if (epoch == 0 || sp->feedback->retired() || !HCEnabled()) {
+        return false;
+    }
+    if (!sp->feedback->WaitForDrain()) {
+        return false;
+    }
+    if (sp->feedback->retired() || !HCEnabled() || !Failed()) {
+        return false;
+    }
+
+    // Admission remains closed across reset and version publication. Neither
+    // old normal calls nor panic calls can sample this newly reset breaker.
+    ResetMainSocketForRevive();
+    VersionedRefWithId<Socket>::Revive(at_least_nref);
+    if (!Failed() && sp->feedback->Open(epoch)) {
+        return true;
+    }
+    // Retirement can win between revival and Open(). The base reference
+    // state handles concurrent permanent removal; also release ownership here
+    // if retiring the feedback gate canceled publication of recovery.
+    if (sp->feedback->retired()) {
+        // The base state CAS makes this safe if another path released it.
+        // Retirement permanently blocks routing and feedback admission, so
+        // no new failure transition is needed. Even with a live version, the
+        // socket is recycled once its remaining references are released.
+        VersionedRefWithId<Socket>::ReleaseAdditionalReference();
+    }
+    return false;
 }
 
 void Socket::AddRecentError() {
@@ -1096,8 +1308,47 @@ int Socket::isolated_times() const {
     return 0;
 }
 
-void Socket::FeedbackCircuitBreaker(int error_code, int64_t latency_us) {
-    if (!GetOrNewSharedPart()->circuit_breaker.OnCallEnd(error_code, latency_us)) {
+SocketFeedbackToken Socket::GetFeedbackToken() {
+    SharedPart* sp = GetOrNewSharedPart();
+    uint64_t epoch = sp->main_socket_mode ? sp->feedback->epoch() : 1;
+    if (sp->main_socket_mode && sp->creator_socket_id == id() &&
+        (Failed() || !IsAvailable())) {
+        // App-HC-unavailable endpoints are also panic candidates. Their probes
+        // do not sample the breaker; health-check RPCs have it disabled.
+        epoch = 0;
+    }
+    return SocketFeedbackToken(sp->creator_socket_id, epoch);
+}
+
+void Socket::FeedbackCircuitBreaker(int error_code, int64_t latency_us,
+                                   const SocketFeedbackToken& token) {
+    SharedPart* sp = GetOrNewSharedPart();
+    if (sp->creator_socket_id != token.main_socket_id) {
+        // RTMP reuses sending connections from its own SocketMap. A later
+        // OnCreatingStream() can use ShareStats() to rebind a connection's
+        // SharedPart to another routing agent while an earlier RPC still carries
+        // the original agent's token. Route that feedback to its original agent.
+        // Normal single/pooled/short and H2 sockets share the selected agent's state.
+        SocketUniquePtr main;
+        if (AddressFailedAsWell(token.main_socket_id, &main) >= 0) {
+            main->FeedbackCircuitBreaker(error_code, latency_us, token);
+        }
+        return;
+    }
+    if (sp->main_socket_mode && !sp->feedback->TryEnter(token.epoch)) {
+        return;
+    }
+    BRPC_SCOPE_EXIT {
+        if (sp->main_socket_mode) {
+            sp->feedback->Leave();
+        }
+    };
+    CircuitBreaker& cb = sp->circuit_breaker;
+    if (cb.broken()) {
+        // Isolation remains in effect until the HC owner publishes recovery.
+        return;
+    }
+    if (!cb.OnCallEnd(error_code, latency_us)) {
         if (SetFailed(main_socket_id()) == 0) {
             LOG(ERROR) << "Socket[" << *this << "] isolated by circuit breaker";
         }
@@ -1135,6 +1386,21 @@ int Socket::SetFailed(int error_code, const char* error_fmt, ...) {
         butil::string_vprintf(&error_text, error_fmt, ap);
         va_end(ap);
     }
+    if (!_main_socket_mode) {
+        return VersionedRefWithId<Socket>::SetFailed(error_code, error_text);
+    }
+    // Track explicit/manual failures too. Their synchronous OnFailed callbacks
+    // and the old additional-reference release must finish before HC revives.
+    // EnterFailure() counts active operations; it does not hold a reference to
+    // this Socket or its SharedPart. The base SetFailed() releases the creation-
+    // time additional reference. If neither the caller nor HC holds another
+    // Socket reference, this recycles the Socket and drops its reference to
+    // SharedPart before Leave() runs. Hold SharedPart independently, and declare
+    // sp before the scope guard so Leave() runs before the retained SharedPart
+    // reference is released. Do not access this Socket after the base call.
+    butil::intrusive_ptr<SharedPart> sp(GetOrNewSharedPart());
+    sp->feedback->EnterFailure();
+    BRPC_SCOPE_EXIT { sp->feedback->Leave(); };
     return VersionedRefWithId<Socket>::SetFailed(error_code, error_text);
 }
 
@@ -1427,7 +1693,7 @@ int Socket::DoConnect(const timespec* abstime,
 }
 
 int Socket::ConnectIfNot(const timespec* abstime, WriteRequest* req) {
-    if (_fd.load(butil::memory_order_consume) >= 0) {
+    if (_fd.load(butil::memory_order_acquire) >= 0) {
        return 0;
     }
     // Set tag for client side socket
@@ -1533,7 +1799,7 @@ void Socket::AfterAppConnected(int err, void* data) {
             }
         }
 
-        s->SetFailed(err, "Fail to connect %s: %s",
+        s->SetFailed(NormalizeConnectError(err), "Fail to connect %s: %s",
                      s->description().c_str(), berror(err));
         s->ReleaseAllFailedWriteRequests(req);
     }
@@ -1639,6 +1905,12 @@ int Socket::Write(butil::IOBuf* data, const WriteOptions* options_in) {
     if (options_in) {
         opt = *options_in;
     }
+
+    if (_main_socket_mode) {
+        LOG(ERROR) << "Write() is not allowed in main socket mode";
+        return SetError(opt.id_wait, EINVAL);
+    }
+
     // An auth write (opt.auth_flags != 0) may carry an empty data buffer: some
     // protocols (e.g. mysql) read the server greeting first and send their real
     // bytes from the connection-phase handler, not from `data` here.
@@ -1682,6 +1954,12 @@ int Socket::Write(SocketMessagePtr<>& msg, const WriteOptions* options_in) {
     if (options_in) {
         opt = *options_in;
     }
+
+    if (_main_socket_mode) {
+        LOG(ERROR) << "Write() is not allowed in main socket mode";
+        return SetError(opt.id_wait, EINVAL);
+    }
+
     if (opt.pipelined_count > MAX_PIPELINED_COUNT) {
         LOG(ERROR) << "pipelined_count=" << opt.pipelined_count
                    << " is too large";
@@ -1748,8 +2026,10 @@ int Socket::StartWrite(WriteRequest* req, const WriteOptions& opt) {
     // Connect to remote_side() if not.
     ret = ConnectIfNot(opt.abstime, req);
     if (ret < 0) {
-        saved_errno = errno;
-        SetFailed(errno, "Fail to connect %s directly: %m", description().c_str());
+        const int connect_error = errno;
+        saved_errno = NormalizeConnectError(connect_error);
+        SetFailed(saved_errno, "Fail to connect %s directly: %s",
+                  description().c_str(), berror(connect_error));
         goto FAIL_TO_WRITE;
     } else if (ret == 1) {
         // We are doing connection. Callback `KeepWriteIfConnected'
@@ -2361,7 +2641,7 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
     if (sp) {
         os << "\nshared_part={\n  ref_count=" << sp->ref_count()
            << "\n  socket_pool=";
-        SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
+        SocketPool* pool = sp->socket_pool.load(butil::memory_order_acquire);
         if (pool) {
             os << '[';
             std::vector<SocketId> pooled_sockets;
@@ -2387,7 +2667,9 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
            << "\n}";
     }
     const int fd = ptr->_fd.load(butil::memory_order_relaxed);
-    os << "\nnref=" << NRefOfVRef(vref) - 1
+    os << "\nconnection_type=" << ConnectionTypeToString(ptr->_connection_type)
+       << "\nmain_socket_mode=" << ptr->_main_socket_mode
+       << "\nnref=" << NRefOfVRef(vref) - 1
         //                                ^
         // minus the ref of current callsite(calling PrintSocket)
        << "\nnevent=" << ptr->_nevent.load(butil::memory_order_relaxed)
@@ -2406,7 +2688,7 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
     }
     const int64_t cpuwide_now = butil::cpuwide_time_us();
     InputMessengerProcessor& input_processor = ptr->fd_input_processor();
-    os << "\nhc_count=" << ptr->_hc_count
+    os << "\nhc_count=" << ptr->health_check_count()
        << "\navg_input_msg_size=" << input_processor.avg_msg_size()
         // NOTE: We're assuming that butil::IOBuf.size() is thread-safe, it is now
         // however it's not guaranteed.
@@ -2440,7 +2722,8 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
     const SSLState ssl_state = ptr->ssl_state();
     os << "\npipeline_q=" << npipelined
        << "\nhc_interval_s=" << ptr->_health_check_interval_s
-       << "\nis_hc_related_ref_held=" << ptr->_is_hc_related_ref_held
+       << "\nis_hc_related_ref_held="
+       << ptr->_is_hc_related_ref_held.load(butil::memory_order_relaxed)
        << "\nninprocess=" << ptr->_ninprocess.load(butil::memory_order_relaxed)
        << "\nauth_flag_error=" << ptr->_auth_flag_error.load(butil::memory_order_relaxed)
        << "\nauth_id=" << ptr->_auth_id.value
@@ -2452,7 +2735,14 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
        << ptr->_total_streams_unconsumed_size.load(butil::memory_order_relaxed)
        << "\nninflight_app_health_check="
        << ptr->_ninflight_app_health_check.load(butil::memory_order_relaxed)
-       << "\nagent_socket_id=";
+       << "\nsingle_socket_id=";
+    SocketId ssid = ptr->_single_socket_id.load(butil::memory_order_acquire);
+    if (ssid != INVALID_SOCKET_ID) {
+        os << ssid;
+    } else {
+        os << "(none)";
+    }
+    os << "\nagent_socket_id=";
     const SocketId asid = ptr->_agent_socket_id.load(butil::memory_order_relaxed);
     if (asid != INVALID_SOCKET_ID) {
         os << asid;
@@ -2602,12 +2892,36 @@ void Socket::DebugSocket(std::ostream& os, SocketId id) {
 }
 
 int Socket::CheckHealth() {
-    if (_hc_count == 0) {
+    if (health_check_count() == 0) {
         LOG(INFO) << "Checking " << *this;
     }
     const timespec duetime =
         butil::milliseconds_from_now(_hc_option.health_check_timeout_ms);
-    const int connected_fd = Connect(&duetime, nullptr, nullptr);
+    SocketUniquePtr probe;
+    Socket* connecting_socket = this;
+    if (_main_socket_mode) {
+        // Connect mutates SSL state. Keep HC's transient connection state off
+        // the concurrently observable routing agent. This probe must not
+        // inherit SocketUser/AppConnect lifecycle callbacks or shared stats:
+        // recycling a probe is unrelated to recycling the routing endpoint.
+        SocketOptions options;
+        options.remote_side = _remote_side;
+        options.local_side = _bind_local_side;
+        options.device_name = _device_name;
+        options.initial_ssl_ctx = _ssl_ctx;
+        SocketId probe_id;
+        if (Socket::Create(options, &probe_id) != 0 ||
+            Socket::Address(probe_id, &probe) != 0) {
+            return errno ? errno : ENOMEM;
+        }
+        connecting_socket = probe.get();
+    }
+    BRPC_SCOPE_EXIT {
+        if (probe != nullptr) {
+            probe->SetFailed();
+        }
+    };
+    int connected_fd = connecting_socket->Connect(&duetime, nullptr, nullptr);
     if (connected_fd >= 0) {
         ::close(connected_fd);
         return 0;
@@ -2673,6 +2987,7 @@ inline SocketPool::SocketPool(const SocketOptions& opt)
     , _remote_side(opt.remote_side)
     , _numfree(0)
     , _numinflight(0) {
+    _options.health_check_interval_s = -1;
 }
 
 inline SocketPool::~SocketPool() {
@@ -2723,9 +3038,7 @@ inline int SocketPool::GetSocket(SocketUniquePtr* ptr) {
         }
     }
     // Not found in pool
-    SocketOptions opt = _options;
-    opt.health_check_interval_s = -1;
-    if (get_client_side_messenger()->Create(opt, &sid) == 0 &&
+    if (get_client_side_messenger()->Create(_options, &sid) == 0 &&
         Socket::Address(sid, ptr) == 0) {
         _numinflight.fetch_add(1, butil::memory_order_relaxed);
         return 0;
@@ -2779,7 +3092,7 @@ Socket::SharedPart* Socket::GetOrNewSharedPartSlower() {
     // Create _shared_part optimistically.
     SharedPart* shared_part = GetSharedPart();
     if (shared_part == nullptr) {
-        shared_part = new SharedPart(id());
+        shared_part = new SharedPart(id(), _main_socket_mode);
         shared_part->AddRefManually();
         SharedPart* expected = nullptr;
         if (!_shared_part.compare_exchange_strong(
@@ -2803,6 +3116,8 @@ void Socket::ShareStats(Socket* main_socket) {
 }
 
 SocketOptions Socket::GetSubSocketOptions() const {
+    // Main recovery preserves this derivation configuration while panic calls
+    // may still read it. Recoverable shared state has a separate feedback gate.
     SocketOptions opt;
     opt.remote_side = remote_side();
     opt.local_side = _bind_local_side;
@@ -2812,7 +3127,7 @@ SocketOptions Socket::GetSubSocketOptions() const {
     opt.need_on_edge_trigger = _need_on_edge_trigger;
     opt.initial_ssl_ctx = _ssl_ctx;
     opt.keytable_pool = _keytable_pool;
-    opt.app_connect = _app_connect;
+    opt.app_connect = _transport->configured_app_connect();
     opt.socket_mode = _socket_mode;
     opt.keepalive_options = _keepalive_options;
     opt.tcp_user_timeout_ms = _tcp_user_timeout_ms;
@@ -2833,7 +3148,7 @@ int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
         return -1;
     }
     // Create socket_pool optimistically.
-    SocketPool* socket_pool = main_sp->socket_pool.load(butil::memory_order_consume);
+    SocketPool* socket_pool = main_sp->socket_pool.load(butil::memory_order_acquire);
     if (socket_pool == nullptr) {
         socket_pool = new SocketPool(GetSubSocketOptions());
         SocketPool* expected = nullptr;
@@ -2848,6 +3163,7 @@ int Socket::GetPooledSocket(SocketUniquePtr* pooled_socket) {
         return -1;
     }
     (*pooled_socket)->ShareStats(this);
+    (*pooled_socket)->set_connection_type(CONNECTION_TYPE_POOLED);
     CHECK((*pooled_socket)->parsing_context() == nullptr)
         << "context=" << (*pooled_socket)->parsing_context()
         << " is not NULL when " << *(*pooled_socket) << " is got from"
@@ -2862,7 +3178,7 @@ int Socket::ReturnToPool() {
         SetFailed(EINVAL, "_shared_part is NULL");
         return -1;
     }
-    SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
+    SocketPool* pool = sp->socket_pool.load(butil::memory_order_acquire);
     if (pool == nullptr) {
         LOG(ERROR) << "_shared_part->socket_pool is NULL";
         SetFailed(EINVAL, "_shared_part->socket_pool is NULL");
@@ -2890,7 +3206,7 @@ int Socket::ReturnToPool() {
 bool Socket::HasSocketPool() const {
     SharedPart* sp = GetSharedPart();
     if (sp != nullptr) {
-        return sp->socket_pool.load(butil::memory_order_consume) != nullptr;
+        return sp->socket_pool.load(butil::memory_order_acquire) != nullptr;
     }
     return false;
 }
@@ -2901,7 +3217,7 @@ void Socket::ListPooledSockets(std::vector<SocketId>* out, size_t max_count) {
     if (sp == nullptr) {
         return;
     }
-    SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
+    SocketPool* pool = sp->socket_pool.load(butil::memory_order_acquire);
     if (pool == nullptr) {
         return;
     }
@@ -2913,7 +3229,7 @@ bool Socket::GetPooledSocketStats(int* numfree, int* numinflight) {
     if (sp == nullptr) {
         return false;
     }
-    SocketPool* pool = sp->socket_pool.load(butil::memory_order_consume);
+    SocketPool* pool = sp->socket_pool.load(butil::memory_order_acquire);
     if (pool == nullptr) {
         return false;
     }
@@ -2922,23 +3238,72 @@ bool Socket::GetPooledSocketStats(int* numfree, int* numinflight) {
     return true;
 }
     
-int Socket::GetShortSocket(SocketUniquePtr* short_socket) {
-    if (short_socket == nullptr) {
+int Socket::GetSubSocket(SocketUniquePtr* sub_socket) {
+    if (sub_socket == nullptr) {
         LOG(ERROR) << "short_socket is NULL";
         return -1;
     }
+    if (_connection_type != CONNECTION_TYPE_UNKNOWN) {
+        LOG(ERROR) << "Do not allow get sub socket from " << *this
+                   << " which is already sub socket, "
+                      "connection_type=" << _connection_type;
+        return -1;
+    }
+
     SocketId id;
     SocketOptions opt = GetSubSocketOptions();
     if (get_client_side_messenger()->Create(opt, &id) != 0 ||
-        Address(id, short_socket) != 0) {
+        Address(id, sub_socket) != 0) {
         return -1;
     }
-    (*short_socket)->ShareStats(this);
+    (*sub_socket)->ShareStats(this);
     return 0;
 }
 
+int Socket::GetShortSocket(SocketUniquePtr* short_socket) {
+    int rc = GetSubSocket(short_socket);
+    if (rc != 0) {
+        return rc;
+    }
+    (*short_socket)->set_connection_type(CONNECTION_TYPE_SHORT);
+    return 0;
+}
+
+int Socket::GetSingleSocket(SocketUniquePtr* single_socket) {
+    return GetCachedSocket(&_single_socket_id, single_socket, nullptr);
+}
+
+int Socket::PeekSingleSocket(SocketUniquePtr* out) const {
+    SocketId id = _single_socket_id.load(butil::memory_order_acquire);
+    if (id == INVALID_SOCKET_ID) {
+        return -1;
+    }
+    return Address(id, out);
+}
+
+int Socket::GetSocket(ConnectionType type, SocketUniquePtr* sub_socket) {
+    if (type == CONNECTION_TYPE_SHORT) {
+        return GetShortSocket(sub_socket);
+    } else if (type == CONNECTION_TYPE_SINGLE) {
+        return GetSingleSocket(sub_socket);
+    } else if (type == CONNECTION_TYPE_POOLED) {
+        return GetPooledSocket(sub_socket);
+    }
+    LOG(ERROR) << "Invalid connection type=" << ConnectionTypeToString(type);
+    return EINVAL;
+}
+
 int Socket::GetAgentSocket(SocketUniquePtr* out, bool (*checkfn)(Socket*)) {
-    SocketId id = _agent_socket_id.load(butil::memory_order_relaxed);
+    return GetCachedSocket(&_agent_socket_id, out, checkfn);
+}
+
+int Socket::GetCachedSocket(butil::atomic<SocketId>* cached_id,
+                           SocketUniquePtr* out, bool (*checkfn)(Socket*)) {
+    if (out == nullptr) {
+        LOG(ERROR) << "Output socket pointer is nullptr";
+        return -1;
+    }
+    SocketId id = cached_id->load(butil::memory_order_acquire);
     SocketUniquePtr tmp_sock;
     do {
         if (Address(id, &tmp_sock) == 0) {
@@ -2946,31 +3311,40 @@ int Socket::GetAgentSocket(SocketUniquePtr* out, bool (*checkfn)(Socket*)) {
                 out->swap(tmp_sock);
                 return 0;
             }
+            // Drop the cache's additional reference. Existing callers may
+            // finish using this rejected connection through their own refs.
             tmp_sock->ReleaseAdditionalReference();
         }
         do {
-            if (GetShortSocket(&tmp_sock) != 0) {
-                LOG(ERROR) << "Fail to get short socket from " << *this;
+            if (GetSubSocket(&tmp_sock) != 0) {
+                LOG(ERROR) << "Fail to get socket from " << *this;
                 return -1;
             }
             if (checkfn == nullptr || checkfn(tmp_sock.get())) {
                 break;
             }
+            // This candidate was never published. Release its creation-time
+            // additional reference; replacing tmp_sock releases the other.
             tmp_sock->ReleaseAdditionalReference();
         } while (1);
 
-        if (_agent_socket_id.compare_exchange_strong(
+        // Finish initialization before publishing the cached id. Readers
+        // acquire this cache because Address alone does not publish OnCreated.
+        tmp_sock->set_connection_type(CONNECTION_TYPE_SINGLE);
+        if (cached_id->compare_exchange_strong(
                 id, tmp_sock->id(), butil::memory_order_acq_rel)) {
             out->swap(tmp_sock);
             return 0;
         }
+        // Another thread published first. Discard our candidate's additional
+        // reference; tmp_sock releases its own ref on reassignment or return.
         tmp_sock->ReleaseAdditionalReference();
-        // id was updated, re-address
+        // CAS updated id to the winning cache entry; re-address it.
     } while (1);
 }
 
 int Socket::PeekAgentSocket(SocketUniquePtr* out) const {
-    SocketId id = _agent_socket_id.load(butil::memory_order_relaxed);
+    SocketId id = _agent_socket_id.load(butil::memory_order_acquire);
     if (id == INVALID_SOCKET_ID) {
         return -1;
     }

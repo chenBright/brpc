@@ -152,23 +152,7 @@ void ConnectionsService::PrintConnections(
     SocketStat stat;
     std::string nshead_service_name; // shared in following for iterations.
     std::vector<SocketId> first_id;
-    for (size_t i = 0; i < conns.size(); ++i) {
-        const SocketId socket_id = conns[i];
-        SocketUniquePtr ptr;
-        bool failed = false;
-        if (Socket::Address(socket_id, &ptr) != 0) {
-            int ret = Socket::AddressFailedAsWell(socket_id, &ptr);
-            if (ret < 0) {
-                continue;
-            } else if (ret > 0) {
-                if (!ptr->HCEnabled()) {
-                    // Sockets without HC will soon be destroyed
-                    continue;
-                }
-                failed = true;
-            }
-        }            
-
+    auto print_connection = [&](Socket* ptr, SocketId socket_id, bool failed) {
         if (use_html) {
             os << "<tr><td>";
         }
@@ -193,12 +177,6 @@ void ConnectionsService::PrintConnections(
                << min_width("-", 8) << bar
                << min_width("-", 11) << bar;
         } else {
-            {
-                SocketUniquePtr agent_sock;
-                if (ptr->PeekAgentSocket(&agent_sock) == 0) {
-                    ptr.swap(agent_sock);
-                }
-            }
             // Get name of the protocol. In principle we can dynamic_cast the
             // socket user to InputMessenger but I'm not sure if that's a bit
             // slow (because we have many connections here).
@@ -321,6 +299,44 @@ void ConnectionsService::PrintConnections(
             os << "</td></tr>";
         }
         os << '\n';
+    };
+    for (size_t i = 0; i < conns.size(); ++i) {
+        const SocketId socket_id = conns[i];
+        SocketUniquePtr ptr;
+        bool failed = false;
+        if (Socket::Address(socket_id, &ptr) != 0) {
+            int ret = Socket::AddressFailedAsWell(socket_id, &ptr);
+            if (ret < 0) {
+                continue;
+            } else if (ret > 0) {
+                if (!ptr->HCEnabled()) {
+                    // Sockets without HC will soon be destroyed
+                    continue;
+                }
+                failed = true;
+            }
+        }
+
+        if (failed) {
+            print_connection(ptr.get(), socket_id, true);
+            continue;
+        }
+        // A routing agent may cache both H2 and ordinary single connections.
+        // Show each existing connection, without creating one for inspection.
+        SocketUniquePtr agent;
+        SocketUniquePtr single;
+        ptr->PeekAgentSocket(&agent);
+        ptr->PeekSingleSocket(&single);
+        if (agent != nullptr) {
+            print_connection(agent.get(), socket_id, false);
+        }
+        if (single != nullptr &&
+            (agent == nullptr || single->id() != agent->id())) {
+            print_connection(single.get(), socket_id, false);
+        }
+        if (agent == nullptr && single == nullptr) {
+            print_connection(ptr.get(), socket_id, false);
+        }
     }
     if (use_html) {
         os << "</table>\n";

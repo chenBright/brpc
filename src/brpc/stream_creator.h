@@ -37,12 +37,14 @@ public:
     // This function would not be called if some preconditions are not
     // satisfied.
     // Params:
-    //  inout: pointing to the socket to send requests by default,
+    //  inout: pointing to the selected server socket,
     //    replaceable by user created ones (or keep as it is). remote_side()
     //    of the replaced socket must be same with the default socket.
-    //    The replaced socket should take cntl->connection_type() into account
-    //    since the framework sends request by the replaced socket directly
-    //    when stream_creator is present.
+    //    If the returned socket is in main socket mode, the framework obtains
+    //    and manages the actual sending connection according to
+    //    cntl->connection_type(), including when the routing socket is replaced.
+    //    A replaced I/O socket should take cntl->connection_type() into account
+    //    since the framework sends requests by that socket directly.
     //  cntl: contains contexts of the RPC, if there's any error during
     //    replacement, call cntl->SetFailed().
     virtual StreamUserData* OnCreatingStream(SocketUniquePtr* inout,
@@ -66,7 +68,7 @@ public:
     // This function MUST be called to clean up resources if OnCreatingStream
     // of StreamCreator has returned a valid StreamUserData pointer.
     // Params:
-    //   sending_sock: The socket chosen by OnCreatingStream(), if an error
+    //   sending_sock: The actual socket used to send requests, if an error
     //     happens during choosing, the enclosed socket is nullptr.
     //   cntl: contexts of the RPC.
     //   error_code: Use this instead of cntl->ErrorCode().

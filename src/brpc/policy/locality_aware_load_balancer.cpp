@@ -271,6 +271,32 @@ int LocalityAwareLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) 
     if (n == 0) {
         return ENODATA;
     }
+
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    size_t panic_index = 0;
+    size_t excluded_panic_index = 0;
+    size_t excluded_index = 0;
+    auto remember_excluded = [&](SocketUniquePtr& socket, size_t index) {
+        if (excluded_ptr == nullptr) {
+            socket->ReAddress(&excluded_ptr);
+            excluded_index = index;
+        }
+    };
+    auto remember_panic = [&](SocketUniquePtr& socket, size_t index) {
+        if (excluded_ptr != nullptr || panic_ptr != nullptr) {
+            return;
+        }
+        if (!ExcludedServers::IsExcluded(in.excluded, socket->id())) {
+            socket->ReAddress(&panic_ptr);
+            panic_index = index;
+        } else if (excluded_panic_ptr == nullptr) {
+            socket->ReAddress(&excluded_panic_ptr);
+            excluded_panic_index = index;
+        }
+    };
     size_t ntry = 0;
     size_t nloop = 0;
     int64_t total = _total.load(butil::memory_order_relaxed);
@@ -283,7 +309,7 @@ int LocalityAwareLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) 
         // production servers. If it does, there must be a bug.
         if (++nloop > 10000) {
             LOG(ERROR) << "A selection runs too long!";
-            return EHOSTDOWN;
+            break;
         }
         
         // Locate a weight range in the tree. This is obviously not atomic and
@@ -302,57 +328,110 @@ int LocalityAwareLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) 
             if (index < n) {
                 continue;
             }
-        } else if (IsServerAvailable(info.server_id, out->ptr)) {
-            if ((ntry + 1) == n  // Instead of fail with EHOSTDOWN, we prefer
-                                 // choosing the server again.
-                || !ExcludedServers::IsExcluded(in.excluded, info.server_id)) {
-                if (!in.changable_weights) {
-                    return 0;
-                }
-                const Weight::AddInflightResult r =
-                    info.weight->AddInflight(in, index, dice - left);
-                if (r.weight_diff) {
-                    s->UpdateParentWeights(r.weight_diff, index);
-                    _total.fetch_add(r.weight_diff, butil::memory_order_relaxed);
-                }
-                if (r.chosen) {
-                    out->need_feedback = true;
-                    return 0;
-                }
-            }
-            if (++ntry >= n) {
-                break;
-            }
-        } else if (in.changable_weights) {
-            const int64_t diff =
-                info.weight->MarkFailed(index, total / n);
-            if (diff) {
-                s->UpdateParentWeights(diff, index);
-                _total.fetch_add(diff, butil::memory_order_relaxed);
-            }
-            if (dice >= left + self + diff) {
-                dice -= left + self + diff;
-                index = index * 2 + 2;
-            } else {
-		// left child may contain available nodes
-		dice = butil::fast_rand_less_than(left);
-		index = index * 2 + 1;
-	    }
-	    if (index < n) {
-		continue;
-            }
-            if (++ntry >= n) {
-                break;
-            }
         } else {
+            int rc = Socket::AddressFailedAsWell(info.server_id, &ptr);
+            if (rc != -1 && !ptr->Failed() && ptr->IsAvailable()) {
+                if (!ExcludedServers::IsExcluded(in.excluded, info.server_id)) {
+                    if (!in.changable_weights) {
+                        *out->ptr = std::move(ptr);
+                        return 0;
+                    }
+                    Weight::AddInflightResult r =
+                        info.weight->AddInflight(in, index, dice - left);
+                    if (r.weight_diff) {
+                        s->UpdateParentWeights(r.weight_diff, index);
+                        _total.fetch_add(r.weight_diff, butil::memory_order_relaxed);
+                    }
+                    if (r.chosen) {
+                        out->need_feedback = true;
+                        *out->ptr = std::move(ptr);
+                        return 0;
+                    }
+                } else {
+                    remember_excluded(ptr, index);
+                }
+            } else {
+                if (rc != -1 && !ptr->IsLogOff()) {
+                    remember_panic(ptr, index);
+                }
+                if (in.changable_weights) {
+                    int64_t diff = info.weight->MarkFailed(index, total / n);
+                    if (diff) {
+                        s->UpdateParentWeights(diff, index);
+                        _total.fetch_add(diff, butil::memory_order_relaxed);
+                    }
+                    if (dice >= left + self + diff) {
+                        dice -= left + self + diff;
+                        index = index * 2 + 2;
+                    } else {
+                        // left child may contain available nodes
+                        dice = butil::fast_rand_less_than(left);
+                        index = index * 2 + 1;
+                    }
+                    if (index < n) {
+                        continue;
+                    }
+                }
+            }
             if (++ntry >= n) {
                 break;
-            } 
+            }
         }
         total = _total.load(butil::memory_order_relaxed);
         dice = butil::fast_rand_less_than(total);
         index = 0;
     }
+
+    // Weighted attempts can revisit a peer and stop before seeing every
+    // server. Scan the whole list for a healthy non-excluded peer before
+    // using any saved fallback.
+    // Fallback calls must reserve inflight weight too, so their completion
+    // updates latency and releases the reservation just like weighted picks.
+    auto select_fallback = [&](SocketUniquePtr& socket, size_t index) {
+        if (in.changable_weights) {
+            // A zero dice forces admission regardless of inflight punishment.
+            // Concurrently removed weights are disabled and need no feedback.
+            Weight::AddInflightResult r =
+                s->weight_tree[index].weight->AddInflight(in, index, 0);
+            if (r.weight_diff) {
+                s->UpdateParentWeights(r.weight_diff, index);
+                _total.fetch_add(r.weight_diff, butil::memory_order_relaxed);
+            }
+            out->need_feedback = r.chosen;
+        }
+        *out->ptr = std::move(socket);
+    };
+    size_t offset = butil::fast_rand_less_than(n);
+    for (size_t i = 0; i < n; ++i) {
+        size_t scan_index = (offset + i) % n;
+        SocketId id = s->weight_tree[scan_index].server_id;
+        if (Socket::AddressFailedAsWell(id, &ptr) < 0 || ptr->IsLogOff()) {
+            continue;
+        }
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                select_fallback(ptr, scan_index);
+                return 0;
+            }
+            remember_excluded(ptr, scan_index);
+        } else {
+            remember_panic(ptr, scan_index);
+        }
+    }
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        select_fallback(excluded_ptr, excluded_index);
+        return 0;
+    }
+    if (panic_ptr != nullptr) {
+        select_fallback(panic_ptr, panic_index);
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        select_fallback(excluded_panic_ptr, excluded_panic_index);
+        return 0;
+    }
+    // All servers are log off.
     return EHOSTDOWN;
 }
 

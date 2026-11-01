@@ -93,7 +93,8 @@ size_t RoundRobinLoadBalancer::RemoveServersInBatch(
     return n;
 }
 
-int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+int RoundRobinLoadBalancer::SelectServerWithClusterRecoverPolicy(const SelectIn& in,
+                                                                 SelectOut* out) {
     butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         return ENOMEM;
@@ -130,6 +131,90 @@ int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
     }
     s.tls() = tls;
     return EHOSTDOWN;
+}
+
+int RoundRobinLoadBalancer::SelectServerWithPanicPolicy(const SelectIn& in, SelectOut* out) {
+    butil::DoublyBufferedData<Servers, TLS>::ScopedPtr s;
+    if (_db_servers.Read(&s) != 0) {
+        return ENOMEM;
+    }
+    size_t n = s->server_list.size();
+    if (n == 0) {
+        return ENODATA;
+    }
+
+    TLS tls = s.tls();
+    if (tls.stride == 0) {
+        tls.stride = bthread::prime_offset();
+        // use random at first time, for the case of
+        // use rr lb every time in new thread
+        tls.offset = butil::fast_rand_less_than(n);
+    }
+
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    TLS tls_panic = tls;
+    TLS tls_excluded_panic = tls;
+    TLS tls_excluded = tls;
+    for (size_t i = 0; i < n; ++i) {
+        tls.offset = (tls.offset + tls.stride) % n;
+        SocketId id = s->server_list[tls.offset].id;
+        int rc = Socket::AddressFailedAsWell(id, &ptr);
+        if (rc == -1 || ptr->IsLogOff()) {
+            continue;
+        }
+
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                // An available server is found.
+                *out->ptr = std::move(ptr);
+                s.tls() = tls;
+                return 0;
+            }
+            if (excluded_ptr == nullptr) {
+                ptr->ReAddress(&excluded_ptr);
+                tls_excluded = tls;
+            }
+        } else if (excluded_ptr == nullptr && panic_ptr == nullptr) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                ptr->ReAddress(&panic_ptr);
+                tls_panic = tls;
+            } else if (excluded_panic_ptr == nullptr) {
+                ptr->ReAddress(&excluded_panic_ptr);
+                tls_excluded_panic = tls;
+            }
+        }
+    }
+
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        *out->ptr = std::move(excluded_ptr);
+        s.tls() = tls_excluded;
+        return 0;
+    }
+    if (panic_ptr != nullptr) {
+        *out->ptr = std::move(panic_ptr);
+        s.tls() = tls_panic;
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        *out->ptr = std::move(excluded_panic_ptr);
+        s.tls() = tls_excluded_panic;
+        return 0;
+    }
+    // All servers are log off.
+    s.tls() = tls;
+    return EHOSTDOWN;
+}
+
+int RoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+    if (_cluster_recover_policy == nullptr) {
+        return SelectServerWithPanicPolicy(in, out);
+    } else {
+        return SelectServerWithClusterRecoverPolicy(in, out);
+    }
 }
 
 RoundRobinLoadBalancer* RoundRobinLoadBalancer::New(

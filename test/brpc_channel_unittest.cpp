@@ -22,12 +22,15 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <poll.h>
+#include <functional>
+#include <thread>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #include <google/protobuf/descriptor.h>
 #include "butil/time.h"
 #include "butil/macros.h"
 #include "butil/logging.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/files/temp_file.h"
 #include "butil/fd_guard.h"
 #include "brpc/socket.h"
@@ -45,6 +48,8 @@
 #include "brpc/selective_channel.h"
 #include "brpc/socket_map.h"
 #include "brpc/controller.h"
+#include "brpc/global.h"
+#include "brpc/stream_creator.h"
 #include "echo.pb.h"
 #include "brpc/options.pb.h"
 
@@ -2090,7 +2095,9 @@ protected:
         cntl.Reset();
         cntl.set_max_retry(RETRY_NUM);
         CallMethod(&channel, &cntl, &req, &res, async);
-        EXPECT_EQ(EHOSTDOWN, cntl.ErrorCode());
+        // Both single-address and load-balanced channels retry through panic
+        // and surface the error from the underlying connection attempt.
+        EXPECT_EQ(ECONNREFUSED, cntl.ErrorCode()) << cntl.ErrorText();
         EXPECT_EQ(RETRY_NUM, cntl.retried_count());
     }
 
@@ -2467,6 +2474,492 @@ TEST(ResponseSocketTest, real_rpc_responses_match_sending_socket) {
     }
     server.Stop(0);
     server.Join();
+}
+
+TEST(StreamCreatorTest, default_socket_derivation_and_replacement) {
+    class EchoService : public test::EchoService {
+        void Echo(google::protobuf::RpcController*,
+                  const test::EchoRequest* request,
+                  test::EchoResponse* response,
+                  google::protobuf::Closure* done) override {
+            brpc::ClosureGuard done_guard(done);
+            response->set_message(request->message());
+        }
+    } service;
+    class TestStreamCreator : public brpc::StreamCreator,
+                              public brpc::StreamUserData {
+    public:
+        enum SocketChoice { KEEP_DEFAULT, REPLACE_IO, REPLACE_MAIN };
+        explicit TestStreamCreator(SocketChoice choice) : socket_choice(choice) {}
+        ~TestStreamCreator() override {
+            if (sending_socket != nullptr && socket_choice == REPLACE_IO &&
+                sending_socket->connection_type() == brpc::CONNECTION_TYPE_SHORT) {
+                sending_socket->SetFailed();
+            }
+            if (routing_socket != nullptr) {
+                routing_socket->SetFailed();
+            }
+        }
+        brpc::StreamUserData* OnCreatingStream(
+                brpc::SocketUniquePtr* inout, brpc::Controller* cntl) override {
+            default_socket_id = (*inout)->id();
+            ++created;
+            if (socket_choice == REPLACE_IO &&
+                (*inout)->GetSocket(cntl->connection_type(), inout) != 0) {
+                cntl->SetFailed("Fail to replace socket");
+            } else if (socket_choice == REPLACE_MAIN) {
+                brpc::SocketOptions options;
+                options.main_socket_mode = true;
+                options.remote_side = (*inout)->remote_side();
+                brpc::SocketId id;
+                if (brpc::Socket::Create(options, &id) != 0) {
+                    cntl->SetFailed("Fail to create routing socket");
+                    return this;
+                }
+                if (brpc::Socket::Address(id, &routing_socket) != 0 ||
+                    brpc::Socket::Address(id, inout) != 0) {
+                    brpc::Socket::SetFailed(id);
+                    cntl->SetFailed("Fail to address routing socket");
+                }
+            }
+            return this;
+        }
+        void DestroyStreamCreator(brpc::Controller*) override {
+            ++destroyed;
+        }
+        void DestroyStreamUserData(brpc::SocketUniquePtr& socket,
+                                   brpc::Controller*, int error_code,
+                                   bool end_of_rpc) override {
+            ++completed;
+            EXPECT_EQ(0, error_code);
+            EXPECT_TRUE(end_of_rpc);
+            ASSERT_NE(nullptr, socket.get());
+            ASSERT_EQ(0, brpc::Socket::Address(socket->id(), &sending_socket));
+            sending_main_socket_id = socket->main_socket_id();
+        }
+
+        int created = 0;
+        int destroyed = 0;
+        int completed = 0;
+        const SocketChoice socket_choice;
+        brpc::SocketId default_socket_id = brpc::INVALID_SOCKET_ID;
+        brpc::SocketId sending_main_socket_id = brpc::INVALID_SOCKET_ID;
+        brpc::SocketUniquePtr sending_socket;
+        brpc::SocketUniquePtr routing_socket;
+    };
+
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    auto stop_server = butil::MakeScopeGuard([&] {
+        server.Stop(0);
+        server.Join();
+    });
+    brpc::ConnectionType connections[] = {
+        brpc::CONNECTION_TYPE_SINGLE, brpc::CONNECTION_TYPE_POOLED,
+        brpc::CONNECTION_TYPE_SHORT};
+    for (brpc::ConnectionType connection : connections) {
+        SCOPED_TRACE(brpc::ConnectionTypeToString(connection));
+        brpc::ChannelOptions options;
+        options.connection_type = connection;
+        options.timeout_ms = 5000;
+        options.max_retry = 0;
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+        test::EchoService_Stub stub(&channel);
+        brpc::SocketId previous_socket_id = brpc::INVALID_SOCKET_ID;
+        for (int i = 0; i < 6; ++i) {
+            auto choice = static_cast<TestStreamCreator::SocketChoice>(i / 2);
+            SCOPED_TRACE(::testing::Message() << "socket_choice=" << choice);
+            TestStreamCreator creator(choice);
+            brpc::Controller cntl;
+            cntl.set_stream_creator(&creator);
+            test::EchoRequest request;
+            test::EchoResponse response;
+            request.set_message("keep default socket");
+            stub.Echo(&cntl, &request, &response, nullptr);
+            ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            EXPECT_EQ(request.message(), response.message());
+            EXPECT_EQ(1, creator.created);
+            EXPECT_EQ(1, creator.completed);
+            EXPECT_EQ(1, creator.destroyed);
+            EXPECT_EQ(channel._server_id, creator.default_socket_id);
+            ASSERT_NE(nullptr, creator.sending_socket.get());
+            EXPECT_NE(creator.default_socket_id, creator.sending_socket->id());
+            EXPECT_FALSE(creator.sending_socket->is_main_socket_mode());
+            if (choice == TestStreamCreator::REPLACE_MAIN) {
+                ASSERT_NE(nullptr, creator.routing_socket.get());
+                EXPECT_TRUE(creator.routing_socket->is_main_socket_mode());
+                EXPECT_NE(creator.default_socket_id, creator.routing_socket->id());
+                EXPECT_EQ(creator.routing_socket->id(),
+                          creator.sending_main_socket_id);
+                EXPECT_FALSE(creator.routing_socket->Failed());
+            }
+            EXPECT_EQ(connection, creator.sending_socket->connection_type());
+            if (connection == brpc::CONNECTION_TYPE_SINGLE) {
+                EXPECT_FALSE(creator.sending_socket->Failed());
+                if (i != 0 && choice != TestStreamCreator::REPLACE_MAIN) {
+                    EXPECT_EQ(previous_socket_id, creator.sending_socket->id());
+                }
+            } else {
+                // Pooled sockets are closed since the maximum pool size is
+                // zero. A creator-supplied short socket remains owned by the
+                // creator; a framework-derived one must be closed by brpc.
+                EXPECT_EQ(connection == brpc::CONNECTION_TYPE_POOLED ||
+                          choice != TestStreamCreator::REPLACE_IO,
+                          creator.sending_socket->Failed());
+            }
+            previous_socket_id = creator.sending_socket->id();
+            EXPECT_EQ(0, channel.CheckHealth());
+            if (connection == brpc::CONNECTION_TYPE_POOLED &&
+                choice == TestStreamCreator::REPLACE_MAIN) {
+                int numfree = -1;
+                int numinflight = -1;
+                ASSERT_TRUE(creator.routing_socket->GetPooledSocketStats(
+                    &numfree, &numinflight));
+                EXPECT_EQ(0, numfree);
+                EXPECT_EQ(0, numinflight);
+            }
+        }
+        if (connection == brpc::CONNECTION_TYPE_POOLED) {
+            brpc::SocketUniquePtr main_socket;
+            ASSERT_EQ(0, brpc::Socket::Address(channel._server_id, &main_socket));
+            int numfree = -1;
+            int numinflight = -1;
+            ASSERT_TRUE(main_socket->GetPooledSocketStats(&numfree, &numinflight));
+            EXPECT_EQ(0, numfree);
+            EXPECT_EQ(0, numinflight);
+        }
+    }
+}
+
+TEST(ChannelHealthTest, single_address_panic_keeps_sending_business_requests) {
+    class EchoService : public test::EchoService {
+        void Echo(google::protobuf::RpcController*,
+                  const test::EchoRequest* request,
+                  test::EchoResponse* response,
+                  google::protobuf::Closure* done) override {
+            brpc::ClosureGuard done_guard(done);
+            response->set_message(request->message());
+        }
+    } service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    auto stop_server = butil::MakeScopeGuard([&] {
+        server.Stop(0);
+        server.Join();
+    });
+    for (auto connection : {brpc::CONNECTION_TYPE_SINGLE,
+                            brpc::CONNECTION_TYPE_POOLED,
+                            brpc::CONNECTION_TYPE_SHORT}) {
+        SCOPED_TRACE(brpc::ConnectionTypeToString(connection));
+        brpc::ChannelOptions options;
+        options.connection_type = connection;
+        options.enable_circuit_breaker = true;
+        options.timeout_ms = 5000;
+        options.max_retry = 0;
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+        brpc::SocketUniquePtr main;
+        ASSERT_EQ(0, brpc::Socket::Address(channel._server_id, &main));
+        // Prevent background recovery from hiding whether panic was used.
+        const bool hc_ref_held = main->_is_hc_related_ref_held.exchange(
+            false, butil::memory_order_acq_rel);
+        auto restore_health_check = butil::MakeScopeGuard([&] {
+            main->_ninflight_app_health_check.store(0, butil::memory_order_relaxed);
+            // Keep ownership of the HC ref throughout the test and restore
+            // its atomic flag before Channel destruction releases the ref.
+            main->_is_hc_related_ref_held.store(hc_ref_held, butil::memory_order_release);
+        });
+        test::EchoService_Stub stub(&channel);
+        for (int state = 0; state < 3; ++state) {
+            SCOPED_TRACE(::testing::Message() << "state=" << state);
+            if (state == 0) {
+                main->_ninflight_app_health_check.store(1, butil::memory_order_relaxed);
+            } else if (state == 1) {
+                main->_ninflight_app_health_check.store(0, butil::memory_order_relaxed);
+                ASSERT_EQ(0, main->SetFailed());
+            } else {
+                main->SetLogOff();
+            }
+            ASSERT_NE(0, channel.CheckHealth());
+            for (int i = 0; i < 4; ++i) {
+                brpc::Controller cntl;
+                test::EchoRequest request;
+                test::EchoResponse response;
+                request.set_message("panic request");
+                stub.Echo(&cntl, &request, &response, nullptr);
+                if (state == 2) {
+                    EXPECT_EQ(EHOSTDOWN, cntl.ErrorCode()) << cntl.ErrorText();
+                } else {
+                    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+                    EXPECT_EQ(request.message(), response.message());
+                    EXPECT_NE(0, channel.CheckHealth());
+                }
+            }
+        }
+    }
+}
+
+TEST(ResponseSocketTest, business_errno_does_not_isolate_main_socket) {
+    class ErrorService : public test::EchoService {
+        void Echo(google::protobuf::RpcController* controller,
+                  const test::EchoRequest* request,
+                  test::EchoResponse* response,
+                  google::protobuf::Closure* done) override {
+            brpc::ClosureGuard done_guard(done);
+            response->set_message(request->message());
+            if (request->code() != 0) {
+                static_cast<brpc::Controller*>(controller)->SetFailed(
+                    request->code(), "business error");
+            }
+        }
+    } service;
+    brpc::Server server;
+    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
+    ASSERT_EQ(0, server.Start(0, nullptr));
+    auto stop_server = butil::MakeScopeGuard([&] {
+        server.Stop(0);
+        server.Join();
+    });
+    for (auto connection : {brpc::CONNECTION_TYPE_SINGLE,
+                            brpc::CONNECTION_TYPE_POOLED,
+                            brpc::CONNECTION_TYPE_SHORT}) {
+        SCOPED_TRACE(brpc::ConnectionTypeToString(connection));
+        brpc::ChannelOptions options;
+        options.connection_type = connection;
+        options.enable_circuit_breaker = false;
+        options.timeout_ms = 5000;
+        options.max_retry = 0;
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+        brpc::SocketUniquePtr main;
+        ASSERT_EQ(0, brpc::Socket::Address(channel._server_id, &main));
+        test::EchoService_Stub stub(&channel);
+        for (int error : {EINVAL, ECONNREFUSED, ENETUNREACH, EHOSTUNREACH, 0}) {
+            SCOPED_TRACE(::testing::Message() << "error=" << error);
+            brpc::Controller cntl;
+            test::EchoRequest request;
+            test::EchoResponse response;
+            request.set_message("business errno");
+            request.set_code(error);
+            stub.Echo(&cntl, &request, &response, nullptr);
+            EXPECT_EQ(error, cntl.ErrorCode()) << cntl.ErrorText();
+            EXPECT_FALSE(main->Failed());
+            EXPECT_EQ(0, channel.CheckHealth());
+        }
+    }
+}
+
+TEST(ChannelHealthTest, panic_candidates_are_not_healthy) {
+    brpc::GlobalInitializeOrDie();
+    const char* load_balancers[] = {
+        "rr", "random", "wrr", "wr", "la", "p2c", "c_murmurhash",
+        "c_md5", "c_ketama", "c_murmurhash_bl"};
+    for (const char* name : load_balancers) {
+        SCOPED_TRACE(name);
+        brpc::Channel channel;
+        channel._lb.reset(new brpc::LoadBalancerWithNaming);
+        ASSERT_EQ(0, channel._lb->SharedLoadBalancer::Init(name));
+        std::vector<brpc::SocketUniquePtr> sockets;
+        auto cleanup = butil::MakeScopeGuard([&] {
+            for (auto& socket : sockets) {
+                socket->_ninflight_app_health_check.store(
+                    0, butil::memory_order_relaxed);
+                socket->SetFailed();
+            }
+        });
+        for (int i = 0; i < 2; ++i) {
+            brpc::SocketOptions options;
+            options.main_socket_mode = true;
+            ASSERT_EQ(0, str2endpoint("127.0.0.1", 9000 + i,
+                                     &options.remote_side));
+            brpc::ServerId server;
+            server.tag = "50";
+            ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+            brpc::SocketUniquePtr socket;
+            ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+            sockets.push_back(std::move(socket));
+            ASSERT_TRUE(channel._lb->AddServer(server));
+        }
+        EXPECT_EQ(0, channel.CheckHealth());
+        sockets[0]->_ninflight_app_health_check.store(
+            1, butil::memory_order_relaxed);
+        EXPECT_EQ(0, channel.CheckHealth());  // One healthy peer remains.
+        sockets[1]->_ninflight_app_health_check.store(
+            1, butil::memory_order_relaxed);
+        EXPECT_NE(0, channel.CheckHealth());
+
+        // Business selection still succeeds through panic fallback.
+        brpc::SocketUniquePtr selected;
+        brpc::LoadBalancer::SelectIn in = {0, false, true, 0, nullptr};
+        brpc::LoadBalancer::SelectOut out(&selected);
+        EXPECT_EQ(0, channel._lb->SelectServer(in, &out));
+        for (auto& socket : sockets) {
+            socket->_ninflight_app_health_check.store(
+                0, butil::memory_order_relaxed);
+        }
+        EXPECT_EQ(0, channel.CheckHealth());
+        sockets[0]->SetFailed();
+        EXPECT_EQ(0, channel.CheckHealth());
+        sockets[1]->SetFailed();
+        EXPECT_NE(0, channel.CheckHealth());
+        EXPECT_EQ(0, channel._lb->SelectServer(in, &out));
+        for (auto& socket : sockets) {
+            socket->SetLogOff();
+        }
+        EXPECT_NE(0, channel.CheckHealth());
+    }
+}
+
+TEST(ChannelHealthTest, selective_recovers_while_panic_socket_is_referenced) {
+    class RecoveringChannel : public brpc::Channel {
+    public:
+        int CheckHealth() override {
+            checks.fetch_add(1, butil::memory_order_relaxed);
+            return healthy.load(butil::memory_order_acquire) ? 0 : EHOSTDOWN;
+        }
+
+        butil::atomic<bool> healthy{false};
+        butil::atomic<int> checks{0};
+    };
+
+    GFLAGS_NAMESPACE::FlagSaver saved_flags;
+    GFLAGS_NAMESPACE::SetCommandLineOption(
+        "circuit_breaker_min_isolation_duration_ms", "1");
+    GFLAGS_NAMESPACE::SetCommandLineOption(
+        "circuit_breaker_max_isolation_duration_ms", "1");
+    brpc::SelectiveChannel channel;
+    ASSERT_EQ(0, channel.Init("rr", nullptr));
+    std::unique_ptr<RecoveringChannel> sub(new RecoveringChannel);
+    brpc::SelectiveChannel::ChannelHandle handle;
+    ASSERT_EQ(0, channel.AddChannel(sub.get(), &handle));
+    RecoveringChannel* sub_channel = sub.release();  // Owned by channel.
+
+    brpc::SocketUniquePtr fake;
+    ASSERT_EQ(0, brpc::Socket::Address(handle.id, &fake));
+    ASSERT_EQ(0, fake->SetFailed());
+    brpc::SocketUniquePtr panic;
+    brpc::LoadBalancer::SelectIn in = {0, false, false, 0, nullptr};
+    brpc::LoadBalancer::SelectOut out(&panic);
+    ASSERT_EQ(0, channel._chan._lb->SelectServer(in, &out));
+    ASSERT_EQ(handle.id, panic->id());
+    ASSERT_TRUE(panic->Failed());
+
+    // Sender::IssueRPC holds the selected fake socket until the sub-channel's
+    // CallMethod returns. Recovery must proceed even during a slow dispatch.
+    sub_channel->healthy.store(true, butil::memory_order_release);
+    int64_t deadline = butil::cpuwide_time_us() + 5000000;
+    while (fake->Failed() && butil::cpuwide_time_us() < deadline) {
+        bthread_usleep(1000);
+    }
+    EXPECT_FALSE(fake->Failed());
+    EXPECT_GT(sub_channel->checks.load(butil::memory_order_relaxed), 0);
+    EXPECT_EQ(0, channel.CheckHealth());
+
+    // Removing a revived channel retires its routing socket even while the
+    // previous selection still holds a reference.
+    channel.RemoveAndDestroyChannel(handle);
+    EXPECT_TRUE(panic->IsLogOff());
+    EXPECT_FALSE(panic->HCEnabled());
+    brpc::SocketUniquePtr removed;
+    brpc::LoadBalancer::SelectOut removed_out(&removed);
+    EXPECT_EQ(ENODATA, channel._chan._lb->SelectServer(in, &removed_out));
+}
+
+TEST(ChannelHealthTest, selective_removal_releases_reference_after_concurrent_revival) {
+    class GatedHealthChannel : public brpc::Channel {
+    public:
+        int CheckHealth() override {
+            entered.store(true, butil::memory_order_release);
+            while (!released.load(butil::memory_order_acquire)) {
+                bthread_usleep(1000);
+            }
+            return 0;
+        }
+
+        butil::atomic<bool> entered{false};
+        butil::atomic<bool> released{false};
+    };
+    auto wait_for = [](const std::function<bool()>& ready) {
+        int64_t deadline = butil::cpuwide_time_us() + 5000000;
+        while (!ready() && butil::cpuwide_time_us() < deadline) {
+            bthread_usleep(1000);
+        }
+        return ready();
+    };
+
+    GFLAGS_NAMESPACE::FlagSaver saved_flags;
+    GFLAGS_NAMESPACE::SetCommandLineOption(
+        "circuit_breaker_min_isolation_duration_ms", "1");
+    GFLAGS_NAMESPACE::SetCommandLineOption(
+        "circuit_breaker_max_isolation_duration_ms", "1");
+    brpc::SelectiveChannel channel;
+    ASSERT_EQ(0, channel.Init("rr", nullptr));
+    std::unique_ptr<GatedHealthChannel> recovering(new GatedHealthChannel);
+    std::unique_ptr<GatedHealthChannel> blocker(new GatedHealthChannel);
+    brpc::SelectiveChannel::ChannelHandle recovering_handle;
+    brpc::SelectiveChannel::ChannelHandle blocker_handle;
+    ASSERT_EQ(0, channel.AddChannel(recovering.get(), &recovering_handle));
+    GatedHealthChannel* recovering_channel = recovering.release();
+    ASSERT_EQ(0, channel.AddChannel(blocker.get(), &blocker_handle));
+    GatedHealthChannel* blocking_channel = blocker.release();
+    brpc::SocketUniquePtr fake;
+    ASSERT_EQ(0, brpc::Socket::Address(recovering_handle.id, &fake));
+
+    std::thread checker;
+    std::thread remover;
+    bool removal_started = false;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        recovering_channel->released.store(true, butil::memory_order_release);
+        blocking_channel->released.store(true, butil::memory_order_release);
+        if (checker.joinable()) {
+            checker.join();
+        }
+        if (remover.joinable()) {
+            remover.join();
+        }
+        if (removal_started) {
+            // Also clean up the leaked revived reference when this regression
+            // runs against the old conditional-release implementation.
+            fake->ReleaseAdditionalReference();
+        }
+    });
+
+    ASSERT_EQ(0, fake->SetFailed());
+    ASSERT_TRUE(wait_for([&] {
+        return recovering_channel->entered.load(butil::memory_order_acquire);
+    }));
+    ASSERT_EQ(3, fake->nref());  // HC ownership, its task, and this test.
+
+    // This checker skips the failed channel, then blocks in the healthy
+    // channel while holding ChannelBalancer's map mutex.
+    checker = std::thread([&] { EXPECT_EQ(0, channel.CheckHealth()); });
+    ASSERT_TRUE(wait_for([&] {
+        return blocking_channel->entered.load(butil::memory_order_acquire);
+    }));
+    removal_started = true;
+    remover = std::thread([&] {
+        channel.RemoveAndDestroyChannel(recovering_handle);
+    });
+    // The fourth reference proves removal addressed the failed socket and is
+    // now blocked on the map mutex, with a saved AddressFailedAsWell rc of 1.
+    ASSERT_TRUE(wait_for([&] { return fake->nref() == 4; }));
+    recovering_channel->released.store(true, butil::memory_order_release);
+    ASSERT_TRUE(wait_for([&] {
+        return !fake->Failed() && fake->GetFeedbackToken().epoch != 0;
+    }));
+
+    blocking_channel->released.store(true, butil::memory_order_release);
+    checker.join();
+    remover.join();
+    EXPECT_TRUE(fake->IsLogOff());
+    EXPECT_FALSE(fake->HCEnabled());
+    // Removal must consume the reference added by revival even though its
+    // earlier address operation observed a failed socket.
+    EXPECT_TRUE(wait_for([&] { return fake->nref() == 1; }))
+        << "Remaining references: " << fake->nref();
 }
 
 TEST_F(ChannelTest, intrusive_ptr_sanity) {
@@ -3355,7 +3848,7 @@ TEST_F(ChannelTest, authentication_selective) {
 }
 
 TEST_F(ChannelTest, retry) {
-    for (int i = 0; i <= 1; ++i) { // Flag SingleServer 
+    for (int i = 0; i <= 1; ++i) { // Flag SingleServer
         for (int j = 0; j <= 1; ++j) { // Flag Asynchronous
             for (int k = 0; k <=1; ++k) { // Flag ShortConnection
                 TestRetry(i, j, k);

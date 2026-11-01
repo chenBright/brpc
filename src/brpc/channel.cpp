@@ -409,6 +409,7 @@ int Channel::InitSingle(const butil::EndPoint& server_addr_and_port,
     opt.socket_mode = _options.socket_mode;
     opt.hc_option = _options.hc_option;
     opt.device_name = _options.device_name;
+    opt.main_socket_mode = true;
     if (SocketMapInsert(SocketMapKey(server_addr_and_port, sig),
                         &_server_id, opt) != 0) {
         LOG(ERROR) << "Fail to insert into SocketMap";
@@ -457,6 +458,13 @@ int Channel::Init(const char* ns_url,
     ns_opt.socket_option.hc_option =  _options.hc_option;
     ns_opt.socket_option.local_side = client_endpoint;
     ns_opt.socket_option.device_name = _options.device_name;
+    // The endpoint socket created for each server is a pure agent carrying no
+    // RPC IO; every RPC derives an independent sub-socket via GetSocket.
+    // Enable main_socket_mode so health-checking's WaitAndReset does not wait
+    // for the agent's refcount to drop. Panic routing refs failed agents via
+    // AddressFailedAsWell, which would otherwise stall the wait. Symmetric to
+    // the single-server path above.
+    ns_opt.socket_option.main_socket_mode = true;
     if (CreateSocketSSLContext(_options,
                                &ns_opt.socket_option.initial_ssl_ctx) != 0) {
         return -1;
@@ -690,7 +698,13 @@ int Channel::CheckHealth() {
         SocketUniquePtr tmp_sock;
         LoadBalancer::SelectIn sel_in = { 0, false, true, 0, nullptr };
         LoadBalancer::SelectOut sel_out(&tmp_sock);
-        return _lb->SelectServer(sel_in, &sel_out);
+        int rc = _lb->SelectServer(sel_in, &sel_out);
+        if (rc != 0) {
+            return rc;
+        }
+        // Panic fallback can select an unhealthy socket for business traffic.
+        // Such a selection must not make this channel pass a health check.
+        return !tmp_sock->Failed() && tmp_sock->IsAvailable() ? 0 : EHOSTDOWN;
     }
 }
 

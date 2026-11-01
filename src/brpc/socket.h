@@ -74,8 +74,8 @@ class UrmaHandshakeServerV3;
 }
 
 namespace ubring {
-    class UBShmEndpoint;
-    class UBConnect;
+class UBShmEndpoint;
+class UBConnect;
 }
 
 class Socket;
@@ -83,6 +83,104 @@ class AuthContext;
 class EventDispatcher;
 class Stream;
 class Transport;
+
+// Main sockets may be addressed even while failed. Their reference count does
+// not protect a circuit breaker shared with sub-sockets from concurrent reset.
+// Register only the brief completion operation, not the lifetime of the RPC.
+// RPCs never wait for recovery: a closed or obsolete epoch drops feedback.
+//
+// Feedback admission (token.epoch is captured when issuing the RPC):
+//
+//   RPC completion --> TryEnter(token.epoch)
+//                          |
+//                +---------+-----------------+
+//                | admitted                  | zero / stale / closed
+//                v                           v
+//         breaker feedback             discard feedback
+//                |
+//                v
+//             Leave() -- last active operation --> wake HC if closed
+//
+// Failure and recovery (HC = health check):
+//
+//   OPEN -- successful SetFailed() / Close() --> CLOSED (advance epoch)
+//     ^                                             |
+//     |                                      HC probe succeeds
+//     |                                             v
+//     |                                    save closed_epoch()
+//     |                                             |
+//     |                                WaitForDrain(): count == 0
+//     |                                             |
+//     |                             not retired, HC held, still failed?
+//     |                                             |
+//     |                                reset health -> base Revive()
+//     |                                             |
+//     +------- live socket + Open(saved_epoch) -----+
+//
+//   Any state -- Retire() --> RETIRED (terminal; cancels HC drain wait)
+//
+// Active operations include admitted feedback and explicit SetFailed() calls
+// (via EnterFailure()/Leave()). Close() invalidates old tokens even when the
+// gate is already CLOSED. Recovery aborts if a prerequisite fails; a newer
+// Close() or Retire() makes Open(saved_epoch) fail. Retirement preserves the
+// count until existing operations leave. Panic tokens remain zero even after
+// recovery, so they cannot sample the reset breaker.
+class SocketFeedback {
+public:
+    SocketFeedback();
+
+    DISALLOW_COPY_AND_ASSIGN(SocketFeedback);
+
+    ~SocketFeedback();
+
+    // Zero permanently disables feedback for a call issued during isolation.
+    uint64_t epoch() const;
+
+    bool TryEnter(uint64_t epoch);
+
+    void Leave();
+
+    // An explicit SetFailed is not an RPC sample and must still take effect
+    // while admission is closed. It cannot change the breaker until its socket
+    // version CAS succeeds; while HC resets, the version is still failed.
+    void EnterFailure();
+
+    // Called once for each successful main-socket failure transition. Bump the
+    // epoch even if still closed: AfterRevived() can fail the socket before the
+    // previous recovery has published its open epoch.
+    void Close();
+
+    // Retirement is permanent. Preserve active completions until they leave.
+    void Retire();
+
+    bool retired() const;
+
+    bool drained() const;
+
+    // Only the HC owner waits. Retirement cancels the wait even if a
+    // completion is still active, since this endpoint cannot reopen.
+    bool WaitForDrain();
+
+    uint64_t closed_epoch() const;
+
+    // The HC owner resets shared state before this release publication. A new
+    // failure or retirement prevents an older HC from reopening the endpoint.
+    bool Open(uint64_t epoch);
+
+private:
+    void NotifyWaiter();
+
+    enum : uint64_t {
+        kCountMask = 0xffffffffULL,
+        kEpochStep = 1ULL << 32,
+        kClosed = 1ULL << 63,
+        kRetired = 1ULL << 62,
+        kEpochMask = ~(kClosed | kRetired | kCountMask)
+    };
+    butil::atomic<uint64_t> _state;
+    bthread_mutex_t _drain_mutex;
+    bthread_cond_t _drain_cond;
+};
 
 // Set SO_SNDBUF/SO_RCVBUF according to socket_*_buffer_size flags.
 void SetSocketBufferOptions(int fd);
@@ -131,7 +229,7 @@ public:
 // created by std::make_shared<T>() where T implements AppConnect
 class AppConnect {
 public:
-    virtual ~AppConnect() {}
+    virtual ~AppConnect() = default;
 
     // Called after TCP connected. Call done(error, data) when
     // the application-level connection is established.
@@ -249,7 +347,6 @@ private:
     uint64_t _data;
 };
 
-
 struct SocketSSLContext {
     SocketSSLContext();
     ~SocketSSLContext();
@@ -326,6 +423,9 @@ struct SocketOptions {
     // Tag of this socket
     bthread_tag_t bthread_tag{bthread_self_tag()};
     HealthCheckOption hc_option;
+    // Pure routing/HC agent: no supplied fd or connect_on_create. RPC IO and
+    // probe connection state belong to separate sockets.
+    bool main_socket_mode{false};
 };
 
 // Abstractions on reading from and writing into file descriptors.
@@ -481,15 +581,17 @@ public:
 
     // True if health checking is enabled.
     bool HCEnabled() const {
-        // This fence makes sure that we see change of
-        // `_is_hc_related_ref_held' before changing `_versioned_ref.
-        butil::atomic_thread_fence(butil::memory_order_acquire);
-        return _health_check_interval_s > 0 && _is_hc_related_ref_held;
+        return _health_check_interval_s > 0 &&
+               _is_hc_related_ref_held.load(butil::memory_order_acquire);
     }
 
     // Release the health-checking-related
     // reference which is held on created.
     void ReleaseHCRelatedReference();
+    // Permanently release ownership and prevent revival. Main sockets also
+    // stop routing and feedback. Failure transitions use the base's temporary
+    // release and retain health-check ownership instead.
+    int ReleaseAdditionalReference();
 
     // `user' parameter passed to Create().
     SocketUser* user() const { return _user; }
@@ -510,7 +612,7 @@ public:
     void reset_parsing_context(Destroyable*);
     Destroyable* release_parsing_context();
     Destroyable* parsing_context() const
-    { return _parsing_context.load(butil::memory_order_consume); }
+    { return _parsing_context.load(butil::memory_order_acquire); }
     // Try to set _parsing_context to *ctx when _parsing_context is nullptr.
     // If _parsing_context is nullptr, the set is successful and true is returned.
     // Otherwise, *ctx is Destroy()-ed and replaced with the value of
@@ -545,7 +647,15 @@ public:
 
     int isolated_times() const;
 
-    void FeedbackCircuitBreaker(int error_code, int64_t latency_us);
+    // Capture the token when issuing the attempt, never at completion.
+    void FeedbackCircuitBreaker(int error_code, int64_t latency_us,
+                                const SocketFeedbackToken& token);
+    SocketFeedbackToken GetFeedbackToken();
+
+    // Main agents recover without draining business references. Shared
+    // feedback, however, must finish before the HC owner resets its breaker.
+    // Returns whether recovery succeeded, including reopening main feedback.
+    bool Revive(int32_t at_least_nref);
 
     // Notify `id' object (by calling bthread_id_error) when this Socket
     // has been `SetFailed'. If it already has, notify `id' immediately
@@ -556,13 +666,25 @@ public:
     int ReleaseReferenceIfIdle(int idle_seconds);
 
     // Set ELOGOFF flag to this `Socket' which means further requests
-    // through this `Socket' will receive an ELOGOFF error. This only
-    // affects return value of `IsAvailable' and won't close the inner
-    // fd. Once set, this flag can only be cleared inside `WaitAndReset'.
+    // through this `Socket' will receive an ELOGOFF error. This affects
+    // the return values of `IsAvailable' and `IsLogOff' and won't close
+    // the inner fd. Recovery clears it through ResetHealthCheckState(): in
+    // WaitAndReset for IO sockets, or at successful revival for main agents.
     void SetLogOff();
 
     // Check Whether the socket is available for user requests.
     bool IsAvailable() const;
+
+    // True while the server is logging off, or once a main agent is permanently
+    // retired from routing. Recovery only clears the server logoff flag.
+    // Unlike `IsAvailable', this ignores in-flight app-level health checks
+    // and the circuit-breaker(`Failed') state, so a server that is only
+    // circuit-broken or failing its app-level health check is NOT reported
+    // as logged off. Load balancers use this in their panic path to keep
+    // routing a trickle of traffic to such still-connected servers so that
+    // health-checking can observe them recovering; only a logged-off server
+    // (whose connection is really going away) is excluded there.
+    bool IsLogOff() const;
 
     // Start to process edge-triggered events from the fd.
     // This function does not block caller.
@@ -606,8 +728,12 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) {
+        _preferred_index.store(index, butil::memory_order_relaxed);
+    }
+    int preferred_index() const {
+        return _preferred_index.load(butil::memory_order_relaxed);
+    }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -625,7 +751,9 @@ public:
     void PostponeEOF();
     void CheckEOF();
 
-    SSLState ssl_state() const { return _ssl_state; }
+    SSLState ssl_state() const {
+        return _ssl_state.load(butil::memory_order_relaxed);
+    }
     bool is_ssl() const { return ssl_state() == SSL_CONNECTED; }
     X509* GetPeerCertificate() const;
 
@@ -633,7 +761,9 @@ public:
     static void DebugSocket(std::ostream&, SocketId id);
 
     // Number of Heahth checking since last socket failure.
-    int health_check_count() const { return _hc_count; }
+    int health_check_count() const {
+        return _hc_count.load(butil::memory_order_relaxed);
+    }
 
     // True if this socket was created by Connect.
     bool CreatedByConnect() const;
@@ -641,12 +771,17 @@ public:
     // The socket mode decided at creation.
     SocketMode socket_mode() const { return _socket_mode; }
 
-    // Get an UNUSED socket connecting to the same place as this socket
-    // from the SocketPool of this socket.
-    int GetPooledSocket(SocketUniquePtr* pooled_socket);
+    // True when this socket only handles routing and does not perform I/O.
+    bool is_main_socket_mode() const { return _main_socket_mode; }
 
-    // Return this socket which MUST be got from GetPooledSocket to its
-    // main_socket's pool.
+    // Get an I/O socket connecting to the same place as this socket. SINGLE
+    // reuses a cached connection, POOLED borrows an unused connection from the
+    // pool, and SHORT creates a new connection for each call.
+    // Returns 0 on success, EINVAL for an unsupported type, -1 otherwise.
+    int GetSocket(ConnectionType type, SocketUniquePtr* sub_socket);
+
+    // Return this socket, obtained through GetSocket(CONNECTION_TYPE_POOLED),
+    // to its main_socket's pool.
     int ReturnToPool();
 
     // True if this socket has SocketPool
@@ -658,8 +793,9 @@ public:
     // Return true on success
     bool GetPooledSocketStats(int* numfree, int* numinflight);
 
-    // Create a socket connecting to the same place as this socket.
-    int GetShortSocket(SocketUniquePtr* short_socket);
+    // Take a peek at an existing, non-failed single socket (no creation).
+    // Returns 0 on success.
+    int PeekSingleSocket(SocketUniquePtr* out) const;
 
     // Get and persist a socket connecting to the same place as this socket.
     // If an agent socket was already created and persisted, it's returned
@@ -722,6 +858,21 @@ public:
 
 private:
     DISALLOW_COPY_AND_ASSIGN(Socket);
+
+    // Connection-type-specific implementations of GetSocket().
+    int GetPooledSocket(SocketUniquePtr* pooled_socket);
+    int GetShortSocket(SocketUniquePtr* short_socket);
+    int GetSingleSocket(SocketUniquePtr* single_socket);
+
+    // Create a connection from this socket's immutable configuration and
+    // share its statistics. The caller sets the connection type before use.
+    int GetSubSocket(SocketUniquePtr* sub_socket);
+
+    // Reuse or replace the connection in the supplied cache. Single and
+    // agent sockets use separate caches but the same publication and ownership
+    // rules. A non-null checkfn may reject both cached and new connections.
+    int GetCachedSocket(butil::atomic<SocketId>* cached_id,
+                        SocketUniquePtr* out, bool (*checkfn)(Socket*));
 
     int ConductError(bthread_id_t);
     int StartWrite(WriteRequest*, const WriteOptions&);
@@ -813,6 +964,14 @@ private:
 
     // Wait until nref hits `expected_nref' and reset some internal resources.
     int WaitAndReset(int32_t expected_nref);
+    // Reset recoverable health state, never the lifetime's feedback gate.
+    // Requires drained IO references, or a main agent with admission closed
+    // and previously admitted completions drained.
+    void ResetHealthCheckState();
+    // Also clear the HC count after a successful main-agent probe, before
+    // publishing the live version. Connection configuration stays immutable.
+    void ResetMainSocketForRevive();
+    bool ReviveMainSocket(int32_t at_least_nref);
 
 
     static void* KeepWrite(void*);
@@ -873,6 +1032,9 @@ private:
     SharedPart* GetOrNewSharedPart();
     SharedPart* GetOrNewSharedPartSlower();
 
+    // Main agents use the feedback gate to stop routing after removal.
+    bool IsMainSocketRetired() const;
+
     void CheckEOFInternal();
 
     // _error_code is set after a socket becomes failed, during the time
@@ -886,29 +1048,37 @@ private:
 
     void CancelUnwrittenBytes(size_t bytes);
 
+    void set_connection_type(ConnectionType type) {
+        _connection_type = type;
+    }
+
+    ConnectionType connection_type() const {
+        return _connection_type;
+    }
+
 private:
     // In/Out bytes/messages, SocketPool etc
     // _shared_part is shared by a main socket and all its pooled sockets.
     // Can't use intrusive_ptr because the creation is based on optimistic
     // locking and relies on atomic CAS. We manage references manually.
-    butil::atomic<SharedPart*> _shared_part;
+    butil::atomic<SharedPart*> _shared_part{nullptr};
 
     // [ Set in dispatcher ]
     // To keep the callback in at most one bthread at any time. Read comments
     // about ProcessEvent in socket.cpp to understand the tricks.
-    butil::atomic<int> _nevent;
+    butil::atomic<int> _nevent{0};
 
     // May be set by Acceptor to share keytables between reading threads
     // on sockets created by the Acceptor.
-    bthread_keytable_pool_t* _keytable_pool;
+    bthread_keytable_pool_t* _keytable_pool{nullptr};
 
     // [ Set in ResetFileDescriptor ]
-    butil::atomic<int> _fd;  // -1 when not connected.
-    int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int> _fd{-1};  // -1 when not connected.
+    int _tos{0};                // Type of service which is actually only 8bits.
+    int64_t _reset_fd_real_us{-1}; // When _fd was reset, in microseconds.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
-    butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
+    butil::atomic<uint64_t> _fd_version{0};  // Only used by mysql for now.
 
     // Address of peer. Initialized by SocketOptions.remote_side.
     butil::EndPoint _remote_side;
@@ -928,14 +1098,14 @@ private:
     // Called when edge-triggered events happened on `_fd'. Read comments
     // of EventDispatcher::AddConsumer (event_dispatcher.h)
     // carefully before implementing the callback.
-    void (*_on_edge_triggered_events)(Socket*);
-    bool _need_on_edge_trigger;
+    void (*_on_edge_triggered_events)(Socket*){nullptr};
+    bool _need_on_edge_trigger{false};
     // A set of callbacks to monitor important events of this socket.
     // Initialized by SocketOptions.user
-    SocketUser* _user;
+    SocketUser* _user{nullptr};
 
     // Customize creation of the connection. Initialized by SocketOptions.conn
-    SocketConnection* _conn;
+    SocketConnection* _conn{nullptr};
 
     // User-level connection after TCP-connected.
     // Initialized by SocketOptions.app_connect.
@@ -945,11 +1115,16 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index{-1};
 
-    // Number of HC since the last SetFailed() was called. Set to 0 when the
-    // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()
-    int _hc_count;
+    // Per-socket recovery state. Shared recoverable fields live in SharedPart.
+    // The logoff flag is cleared by ResetHealthCheckState(), and does not
+    // represent the permanent retirement recorded by the main feedback gate.
+    butil::atomic<bool> _logoff_flag{false};
+    // Failed HC attempts since the last recovery. Main agents clear this in
+    // ResetMainSocketForRevive(); IO sockets clear it in Revive() after the
+    // base revival attempt. Do not clear it before a failed probe retry.
+    butil::atomic<int> _hc_count{0};
 
     // The input stream carried by `_fd`, holding the data read from it but not cut off
     // yet. Only the bthread draining the fd (InputMessenger:: OnNewMessages) may touch
@@ -957,10 +1132,10 @@ private:
     InputMessengerProcessor _fd_input_processor;
 
     // Set with cpuwide_time_us() at last read operation
-    butil::atomic<int64_t> _last_readtime_us;
+    butil::atomic<int64_t> _last_readtime_us{0};
 
     // Saved context for parsing, reset before trying other protocols.
-    butil::atomic<Destroyable*> _parsing_context;
+    butil::atomic<Destroyable*> _parsing_context{nullptr};
     // DebugSocket() describes _parsing_context outside the bthread parsing
     // messages, which may reset or release the context at the same time.
     // Both hold this mutex, so that the context is not destroyed while
@@ -970,27 +1145,28 @@ private:
     butil::Mutex _parsing_context_mutex;
 
     // The stream whose data the handlers are currently cutting.
-    butil::atomic<InputMessengerProcessor::StreamType> _parsing_stream_type;
+    butil::atomic<InputMessengerProcessor::StreamType> _parsing_stream_type{
+        InputMessengerProcessor::STREAM_NONE};
 
     // Saving the correlation_id of RPC on protocols that cannot put
     // correlation_id on-wire and do not send multiple requests on one
     // connection simultaneously.
-    uint64_t _correlation_id;
+    uint64_t _correlation_id{0};
 
     // Non-zero when health-checking is on.
-    int _health_check_interval_s;
+    int _health_check_interval_s{-1};
 
-    // The variable indicates whether the reference related
-    // to the health checking is held by someone. It can be
-    // synchronized via _versioned_ref atomic variable.
-    bool _is_hc_related_ref_held;
+    // Whether the creation-time HC reference is still held. A retired main
+    // agent can retain this reference until SocketMap finishes removing it;
+    // permanent retirement is recorded separately in SharedPart::feedback.
+    butil::atomic<bool> _is_hc_related_ref_held{false};
 
     // +-1 bit-+---31 bit---+
     // |  flag |   counter  |
     // +-------+------------+
     // 1-bit flag to ensure `SetEOF' to be called only once
     // 31-bit counter of requests that are currently being processed
-    butil::atomic<uint32_t> _ninprocess;
+    butil::atomic<uint32_t> _ninprocess{1};
 
     // +---32 bit---+---32 bit---+
     // |  auth flag | auth error |
@@ -999,68 +1175,74 @@ private:
     // 0 - not authenticated yet
     // 1 - authentication completed (whether it succeeded or not
     //     depends on `auth error')
-    butil::atomic<uint64_t> _auth_flag_error;
-    bthread_id_t _auth_id;
+    butil::atomic<uint64_t> _auth_flag_error{0};
+    bthread_id_t _auth_id{INVALID_BTHREAD_ID};
 
     // Stores authentication result/context of this socket. This only
     // exists in server side
-    AuthContext* _auth_context;
+    AuthContext* _auth_context{nullptr};
 
     // Only accept ssl connection.
-    bool _force_ssl;
-    SSLState _ssl_state;
+    bool _force_ssl{false};
+    // /connections observes this concurrently with connect/handshake.
+    butil::atomic<SSLState> _ssl_state{SSL_UNKNOWN};
     // SSL objects cannot be read and written at the same time.
     // Use mutex to protect SSL objects when ssl_state is SSL_CONNECTED.
     mutable butil::Mutex _ssl_session_mutex;
-    SSL* _ssl_session;               // owner
+    SSL* _ssl_session{nullptr}; // owner
     std::shared_ptr<SocketSSLContext> _ssl_ctx;
 
-    // Should use SOCKET_MODE_RDMA or SOCKET_MODE_TCP or Other, default is SOCKET_MODE_TCP Transport
-    SocketMode _socket_mode;
+    // Should use SOCKET_MODE_RDMA or SOCKET_MODE_TCP or Other,
+    // default is SOCKET_MODE_TCP Transport
+    SocketMode _socket_mode{SOCKET_MODE_TCP};
     std::unique_ptr<Transport> _transport;
 
+    // Connection type of sub socket.
+    // Connection type of Main socket is always CONNECTION_TYPE_UNKNOWN.
+    ConnectionType _connection_type{CONNECTION_TYPE_UNKNOWN};
+    // Only used as main socket, not used to send data.
+    bool _main_socket_mode{false};
+
     // Pass from controller, for progressive reading.
-    ConnectionType _connection_type_for_progressive_read;
-    butil::atomic<bool> _controller_released_socket;
+    ConnectionType _connection_type_for_progressive_read{CONNECTION_TYPE_UNKNOWN};
+    butil::atomic<bool> _controller_released_socket{false};
 
-    bool _fail_me_at_server_stop;
-
-    // Set by SetLogOff
-    butil::atomic<bool> _logoff_flag;
+    bool _fail_me_at_server_stop{false};
 
     // Concrete error information from SetFailed()
     // Accesses to these 2 fields(especially _error_text) must be protected
     // by _id_wait_list_mutex
-    int _error_code;
+    int _error_code{0};
     std::string _error_text;
 
-    butil::atomic<SocketId> _agent_socket_id;
+    butil::atomic<SocketId> _single_socket_id{INVALID_SOCKET_ID};
+    butil::atomic<SocketId> _agent_socket_id{INVALID_SOCKET_ID};
 
     butil::Mutex _pipeline_mutex;
-    std::deque<PipelinedInfo>* _pipeline_q;
+    std::deque<PipelinedInfo>* _pipeline_q{nullptr};
 
     // For storing call-id of in-progress RPC.
     pthread_mutex_t _id_wait_list_mutex;
     bthread_id_list_t _id_wait_list;
 
     // Set with cpuwide_time_us() at last write operation
-    butil::atomic<int64_t> _last_writetime_us;
+    butil::atomic<int64_t> _last_writetime_us{0};
     // Queued but written
-    butil::atomic<int64_t> _unwritten_bytes;
+    butil::atomic<int64_t> _unwritten_bytes{0};
 
     // Butex to wait for EPOLLOUT event
-    butil::atomic<int>* _epollout_butex;
+    butil::atomic<int>* _epollout_butex{nullptr};
 
     // Storing data that are not flushed into `fd' yet.
-    butil::atomic<WriteRequest*> _write_head;
+    butil::atomic<WriteRequest*> _write_head{nullptr};
 
-    bool _is_write_shutdown;
+    bool _is_write_shutdown{false};
 
     butil::Mutex _stream_mutex;
-    std::set<StreamId> *_stream_set;
-    butil::atomic<int64_t> _total_streams_unconsumed_size;
+    std::set<StreamId>* _stream_set{nullptr};
+    butil::atomic<int64_t> _total_streams_unconsumed_size{0};
 
-    butil::atomic<int64_t> _ninflight_app_health_check;
+    butil::atomic<int64_t> _ninflight_app_health_check{0};
 
     // Socket keepalive related options.
     // Refer to `SocketKeepaliveOptions' for details.
@@ -1074,9 +1256,9 @@ private:
     // untransmitted (due to zero window size) before TCP will
     // forcibly close the corresponding connection and return
     // ETIMEDOUT to the application.
-    int _tcp_user_timeout_ms;
+    int _tcp_user_timeout_ms{-1};
 
-    HttpMethod _http_request_method;
+    HttpMethod _http_request_method{HTTP_METHOD_GET};
     HealthCheckOption _hc_option;
 };
 

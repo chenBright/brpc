@@ -211,6 +211,9 @@ int ChannelBalancer::AddChannel(ChannelBase* sub_channel,
     SocketId sock_id;
     SocketOptions options;
     options.health_check_interval_s = FLAGS_channel_check_interval;
+    // Panic routing can retain this fake socket while the sub-channel is
+    // unhealthy. It has no I/O state, so recovery must not wait for those refs.
+    options.main_socket_mode = true;
 
     if (Socket::Create(options, &sock_id) != 0) {
         LOG(ERROR) << "Fail to create fake socket for sub channel";

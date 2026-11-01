@@ -22,6 +22,7 @@
 #include "butil/time.h"                                // gettimeofday_us
 #include "butil/string_splitter.h"                     // KeyValuePairsSplitter
 #include "butil/strings/string_number_conversions.h"   // StringToUint
+#include "bthread/prime_offset.h"                       // prime_offset
 #include "brpc/socket.h"
 #include "brpc/controller.h"
 #include "brpc/policy/p2c_ewma_load_balancer.h"
@@ -204,14 +205,7 @@ int P2CEwmaLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
     };
 
     const size_t choices = std::min((size_t)_choices, n);
-    if (choices >= n) {
-        // Scan from a random offset so that equal scores do not herd all
-        // clients onto the lowest-indexed server.
-        const size_t start = butil::fast_rand_less_than(n);
-        for (size_t i = 0; i < n; ++i) {
-            consider((start + i) % n);
-        }
-    } else {
+    if (choices < n) {
         // Sample `choices' distinct random servers. Attempts are bounded so
         // that duplicated draws never loop for long.
         size_t chosen[MAX_CHOICES];
@@ -233,22 +227,61 @@ int P2CEwmaLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
             chosen[nchosen++] = index;
             consider(index);
         }
-        if (best == nullptr) {
-            // All sampled servers were excluded or unavailable, fall back
-            // to scoring the whole list before violating exclusion below.
-            for (size_t i = 0; i < n; ++i) {
-                consider(i);
-            }
+    }
+
+    size_t offset = 0;
+    size_t stride = 0;
+    if (best == nullptr) {
+        // Scan when sampling is unnecessary or found no candidate. Reuse a
+        // random start and stride for all full scans, as rr does. Each complete
+        // pass returns offset to its starting position, including on continue.
+        offset = butil::fast_rand_less_than(n);
+        stride = bthread::prime_offset();
+        // A prime stride is coprime to n unless it divides n. Keep visiting
+        // every peer even when a large cluster size is a multiple of it.
+        if (n % stride == 0) {
+            stride = 1;
+        }
+        for (size_t i = 0; i < n; ++i, offset = (offset + stride) % n) {
+            consider(offset);
         }
     }
 
     if (best == nullptr) {
-        // Always take last chance: all servers are excluded, send to any
+        // Take last chance: all servers are excluded, send to any not-failed
         // available one as rr/random do.
-        for (size_t i = 0; i < n; ++i) {
-            if (IsServerAvailable(s->server_list[i].id, &best_ptr)) {
-                best = &s->server_list[i];
+        for (size_t i = 0; i < n; ++i, offset = (offset + stride) % n) {
+            const ServerInfo& info = s->server_list[offset];
+            if (IsServerAvailable(info.id, &best_ptr)) {
+                best = &info;
                 break;
+            }
+        }
+    }
+    if (best == nullptr) {
+        // Panic: all routable peers are unhealthy. Prefer non-excluded peers,
+        // then the lowest load score within each tier. If every peer has been
+        // tried, allow an excluded peer so that traffic can still recover.
+        double panic_score = 0;
+        bool best_excluded = true;
+        for (size_t i = 0; i < n; ++i, offset = (offset + stride) % n) {
+            const ServerInfo& info = s->server_list[offset];
+            SocketUniquePtr ptr;
+            if (Socket::AddressFailedAsWell(info.id, &ptr) == -1 ||
+                ptr->IsLogOff()) {
+                continue;
+            }
+            bool excluded = ExcludedServers::IsExcluded(in.excluded, info.id);
+            if (best != nullptr && !best_excluded && excluded) {
+                continue;
+            }
+            double score = Score(info, now_us);
+            if (best == nullptr || (best_excluded && !excluded) ||
+                (best_excluded == excluded && score < panic_score)) {
+                best = &info;
+                panic_score = score;
+                best_excluded = excluded;
+                best_ptr.swap(ptr);
             }
         }
         if (best == nullptr) {

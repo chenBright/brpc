@@ -335,22 +335,57 @@ int ConsistentHashingLoadBalancer::SelectServer(
     if (s->empty()) {
         return ENODATA;
     }
-    std::vector<Node>::const_iterator choice =
-        std::lower_bound(s->begin(), s->end(), (uint32_t)in.request_code);
+    auto choice = std::lower_bound(s->begin(), s->end(), (uint32_t)in.request_code);
     if (choice == s->end()) {
         choice = s->begin();
     }
-    for (size_t i = 0; i < s->size(); ++i) {
-        if (((i + 1) == s->size() // always take last chance
-             || !ExcludedServers::IsExcluded(in.excluded, choice->server_sock.id))
-            && IsServerAvailable(choice->server_sock.id, out->ptr)) {
-            return 0;
-        } else {
-            if (++choice == s->end()) {
-                choice = s->begin();
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    for (size_t i = 0; i < s->size(); ++i, ++choice) {
+        if (choice == s->end()) {
+            choice = s->begin();
+        }
+        SocketId id = choice->server_sock.id;
+        int rc = Socket::AddressFailedAsWell(id, &ptr);
+        if (rc == -1 || ptr->IsLogOff()) {
+            continue;
+        }
+
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                // An available server is found.
+                *out->ptr = std::move(ptr);
+                return 0;
+            }
+            if (excluded_ptr == nullptr) {
+                ptr->ReAddress(&excluded_ptr);
+            }
+        } else if (excluded_ptr == nullptr && panic_ptr == nullptr) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                ptr->ReAddress(&panic_ptr);
+            } else if (excluded_panic_ptr == nullptr) {
+                ptr->ReAddress(&excluded_panic_ptr);
             }
         }
     }
+
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        *out->ptr = std::move(excluded_ptr);
+        return 0;
+    }
+    // In panic, try a peer not excluded by earlier attempts first.
+    if (panic_ptr != nullptr) {
+        *out->ptr = std::move(panic_ptr);
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        *out->ptr = std::move(excluded_panic_ptr);
+        return 0;
+    }
+    // All servers are log off.
     return EHOSTDOWN;
 }
 
@@ -562,50 +597,78 @@ int ConsistentHashingBoundedLoadBalancer::SelectServer(
     if (choice == s->end()) {
         choice = s->begin();
     }
-    // Walk clockwise from the hashed-to node and take the first server under
-    // capacity. With load_factor > 1 at least one server is below the average
-    // whenever counters are consistent, so the walk finds one; the first
-    // acceptable server is kept as a fallback to guard against transient
-    // inconsistency of the relaxed counters.
+    // Walk clockwise from the hashed-to node and take the first healthy,
+    // non-excluded server under capacity. Keep a healthy fallback in case
+    // only unavailable peers have spare capacity or counters are inconsistent.
+    // Larger priorities win: a non-excluded peer is preferred even when full;
+    // among excluded peers, prefer spare capacity. Ties keep the ring order.
+    enum FallbackPriority {
+        NO_FALLBACK,
+        EXCLUDED_AT_CAPACITY,
+        EXCLUDED_UNDER_CAPACITY,
+        NON_EXCLUDED_AT_CAPACITY
+    };
+    SocketUniquePtr selected_ptr;
     SocketUniquePtr fallback_ptr;
-    ServerLoad* fallback_load = nullptr;
-    ServerLoad* selected_load = nullptr;
-    for (size_t i = 0; i < s->size(); ++i) {
-        SocketUniquePtr ptr;
-        if (((i + 1) == s->size() // always take last chance
-             || !ExcludedServers::IsExcluded(in.excluded, choice->server_sock.id))
-            && IsServerAvailable(choice->server_sock.id, &ptr)) {
-            const std::shared_ptr<ServerLoad>* pload =
-                lm->seek(choice->server_sock.id);
-            ServerLoad* load = (pload != nullptr) ? pload->get() : nullptr;
-            const int32_t inflight = (load != nullptr)
-                ? load->inflight.load(butil::memory_order_relaxed) : 0;
-            if (inflight < capacity) {
-                selected_load = load;
-                out->ptr->swap(ptr);
-                break;
-            }
-            if (fallback_ptr.get() == nullptr) {
-                fallback_load = load;
-                fallback_ptr.swap(ptr);
-            }
-        }
-        if (++choice == s->end()) {
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    FallbackPriority fallback_priority = NO_FALLBACK;
+    for (size_t i = 0; i < s->size(); ++i, ++choice) {
+        if (choice == s->end()) {
             choice = s->begin();
         }
+        SocketId id = choice->server_sock.id;
+        SocketUniquePtr ptr;
+        if (Socket::AddressFailedAsWell(id, &ptr) < 0 || ptr->IsLogOff()) {
+            continue;
+        }
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            const std::shared_ptr<ServerLoad>* pload = lm->seek(id);
+            int32_t inflight = (pload != nullptr)
+                ? (*pload)->inflight.load(butil::memory_order_relaxed) : 0;
+            FallbackPriority priority;
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                if (inflight < capacity) {
+                    selected_ptr.swap(ptr);
+                    break;
+                }
+                priority = NON_EXCLUDED_AT_CAPACITY;
+            } else {
+                priority = inflight < capacity
+                    ? EXCLUDED_UNDER_CAPACITY : EXCLUDED_AT_CAPACITY;
+            }
+            if (priority > fallback_priority) {
+                fallback_ptr.swap(ptr);
+                fallback_priority = priority;
+            }
+        } else if (fallback_ptr == nullptr && panic_ptr == nullptr) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                ptr->ReAddress(&panic_ptr);
+            } else if (excluded_panic_ptr == nullptr) {
+                ptr->ReAddress(&excluded_panic_ptr);
+            }
+        }
     }
-    if (out->ptr->get() == nullptr) {
-        if (fallback_ptr.get() == nullptr) {
+    if (selected_ptr == nullptr) {
+        if (fallback_ptr != nullptr) {
+            selected_ptr.swap(fallback_ptr);
+        } else if (panic_ptr != nullptr) {
+            // Every usable peer is unhealthy. Prefer a peer not excluded
+            // by earlier attempts, preserving the ring order within each tier.
+            selected_ptr.swap(panic_ptr);
+        } else if (excluded_panic_ptr != nullptr) {
+            selected_ptr.swap(excluded_panic_ptr);
+        } else {
             return EHOSTDOWN;
         }
-        selected_load = fallback_load;
-        out->ptr->swap(fallback_ptr);
     }
+    const std::shared_ptr<ServerLoad>* selected_load = lm->seek(selected_ptr->id());
     if (in.changable_weights && selected_load != nullptr) {
-        selected_load->inflight.fetch_add(1, butil::memory_order_relaxed);
+        (*selected_load)->inflight.fetch_add(1, butil::memory_order_relaxed);
         _total_inflight.fetch_add(1, butil::memory_order_relaxed);
         out->need_feedback = true;
     }
+    out->ptr->swap(selected_ptr);
     return 0;
 }
 

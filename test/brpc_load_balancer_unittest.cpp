@@ -20,13 +20,16 @@
 // Date: Sun Jul 13 15:04:18 CST 2014
 
 #include <sys/types.h>
+#include <algorithm>
 #include <map>
+#include <random>
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
 #include "bthread/bthread.h"
 #include "gperftools_helper.h"
 #include "butil/compiler_specific.h"
 #include "butil/containers/doubly_buffered_data.h"
+#include "butil/memory/scope_guard.h"
 #include "brpc/describable.h"
 #include "brpc/socket.h"
 #include "brpc/socket_map.h"
@@ -39,6 +42,7 @@
 #include "brpc/policy/randomized_load_balancer.h"
 #include "brpc/policy/locality_aware_load_balancer.h"
 #include "brpc/policy/consistent_hashing_load_balancer.h"
+#include "brpc/policy/p2c_ewma_load_balancer.h"
 #include "brpc/policy/hasher.h"
 #include "echo.pb.h"
 #include "brpc/channel.h"
@@ -408,7 +412,7 @@ TEST_F(LoadBalancerTest, la_sanity) {
         ValidateLALB(lalb, cur_count);
 
         const size_t before_removal = cur_count;
-        std::random_shuffle(ids.begin(), ids.end());
+        std::shuffle(ids.begin(), ids.end(), std::mt19937(butil::fast_rand()));
         for (size_t i = 0; i < N / 2; ++i) {
             const brpc::ServerId id = ids.back();
             ids.pop_back();
@@ -541,7 +545,8 @@ TEST_F(LoadBalancerTest, update_while_selection) {
             } else {
                 removed.assign(ids.begin(), ids.begin() + 255);
             }
-            std::random_shuffle(removed.begin(), removed.end());
+            std::shuffle(removed.begin(), removed.end(),
+                         std::mt19937(butil::fast_rand()));
             removed.pop_back();
             ASSERT_EQ(removed.size(), lb->RemoveServersInBatch(removed));
             ASSERT_EQ(removed.size(), lb->AddServersInBatch(removed));
@@ -780,7 +785,6 @@ TEST_F(LoadBalancerTest, consistent_hashing) {
                 brpc::ServerId id(8888);
                 brpc::SocketOptions options;
                 options.remote_side = dummy;
-                options.user = new SaveRecycle;
                 ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
                 ids.push_back(id);
                 addrs.push_back(dummy);
@@ -881,20 +885,23 @@ TEST_F(LoadBalancerTest, consistent_hashing_replica_key_length) {
     EXPECT_EQ(0, brpc::Socket::SetFailed(id.id));
 }
 
-TEST_F(LoadBalancerTest, weighted_round_robin) {
-    const char* servers[] = { 
-            "10.92.115.19:8831", 
-            "10.42.108.25:8832", 
-            "10.36.150.32:8833", 
-            "10.36.150.32:8899", 
-            "10.92.149.48:8834", 
-            "10.42.122.201:8835",
-            "10.42.122.202:8836"
+void test_weighted_round_robin(bool panic) {
+    LOG(INFO) << "panic=" << panic;
+
+    const char* servers[] = {
+        "10.92.115.19:8831",
+        "10.42.108.25:8832",
+        "10.36.150.32:8833",
+        "10.36.150.32:8899",
+        "10.92.149.48:8834",
+        "10.42.122.201:8835",
+        "10.42.122.202:8836"
     };
     std::string weight[] = {"3", "2", "7", "200000000", "1ab", "-1", "0"};
     std::map<butil::EndPoint, int> configed_weight;
     brpc::policy::WeightedRoundRobinLoadBalancer wrrlb;
 
+    std::vector<brpc::SocketUniquePtr> ids;
     // Add server to selected list. The server with invalid weight will be skipped.
     for (size_t i = 0; i < ARRAY_SIZE(servers); ++i) {
         const char *addr = servers[i];
@@ -903,21 +910,23 @@ TEST_F(LoadBalancerTest, weighted_round_robin) {
         brpc::ServerId id(8888);
         brpc::SocketOptions options;
         options.remote_side = dummy;
-        options.user = new SaveRecycle;
         ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
         id.tag = weight[i];
+        brpc::SocketUniquePtr ptr;
+        ASSERT_EQ(0, brpc::Socket::Address(id.id, &ptr));
         if (i == 3) {
-            brpc::SocketUniquePtr ptr;
-            ASSERT_EQ(0, brpc::Socket::Address(id.id, &ptr));
             ptr->SetLogOff();
+        } else if (panic) {
+            ptr->SetFailed();
         }
+        ids.push_back(std::move(ptr));
         if ( i < 4 ) {
             int weight_num = 0;
             ASSERT_TRUE(butil::StringToInt(weight[i], &weight_num));
             configed_weight[dummy] = weight_num;
-            EXPECT_TRUE(wrrlb.AddServer(id));
+            ASSERT_TRUE(wrrlb.AddServer(id));
         } else {
-            EXPECT_FALSE(wrrlb.AddServer(id));
+            ASSERT_FALSE(wrrlb.AddServer(id));
         }
     }
 
@@ -932,22 +941,25 @@ TEST_F(LoadBalancerTest, weighted_round_robin) {
     int total_weight = 12;
     std::vector<butil::EndPoint> select_servers;
     for (int i = 0; i != total_weight; ++i) {
-        EXPECT_EQ(0, wrrlb.SelectServer(in, &out));
+        ASSERT_EQ(0, wrrlb.SelectServer(in, &out));
         select_servers.emplace_back(ptr->remote_side());
         ++select_result[ptr->remote_side()];
     }
-    
+
     for (const auto& s : select_servers) {
         std::cout << "1=" << s << ", ";
-    } 
-    std::cout << std::endl;   
-    // Check whether selected result is consistent with expected.
-    EXPECT_EQ((size_t)3, select_result.size());
-    for (const auto& result : select_result) {
-        std::cout << result.first << " result=" << result.second 
-                  << " configured=" << configed_weight[result.first] << std::endl;
-        EXPECT_EQ(result.second, (size_t)configed_weight[result.first]);
     }
+    std::cout << std::endl;
+    // Check whether selected result is consistent with expected.
+    ASSERT_EQ((size_t)3, select_result.size());
+    for (const auto& result : select_result) {
+        ASSERT_EQ(result.second, (size_t)configed_weight[result.first]) << result.first;
+    }
+}
+
+TEST_F(LoadBalancerTest, weighted_round_robin) {
+    test_weighted_round_robin(false);
+    test_weighted_round_robin(true);
 }
 
 TEST_F(LoadBalancerTest, weighted_round_robin_no_valid_server) {
@@ -974,7 +986,7 @@ TEST_F(LoadBalancerTest, weighted_round_robin_no_valid_server) {
             options.user = new SaveRecycle;
             ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
         }
-        EXPECT_TRUE(wrrlb.AddServer(id));
+        ASSERT_TRUE(wrrlb.AddServer(id));
         if (i == 0) {
             exclude->Add(id.id);
         }
@@ -989,10 +1001,17 @@ TEST_F(LoadBalancerTest, weighted_round_robin_no_valid_server) {
     brpc::SocketUniquePtr ptr;
     brpc::LoadBalancer::SelectIn in = { 0, false, false, 0u, exclude };
     brpc::LoadBalancer::SelectOut out(&ptr);
-    EXPECT_EQ(EHOSTDOWN, wrrlb.SelectServer(in, &out));
+    ASSERT_EQ(0, wrrlb.SelectServer(in, &out));
+    ASSERT_TRUE(exclude->IsExcluded((*out.ptr)->id()));
+    (*out.ptr)->SetFailed();
+    ASSERT_EQ(0, wrrlb.SelectServer(in, &out));
+    ASSERT_EQ(0, wrrlb.SelectServer(in, &out));
+    ASSERT_TRUE(exclude->IsExcluded((*out.ptr)->id()));
+    (*out.ptr)->SetFailed();
     brpc::ExcludedServers::Destroy(exclude);
 }
 
+//
 TEST_F(LoadBalancerTest, weighted_randomized) {
     const char* servers[] = {
         "10.92.115.19:8831",
@@ -1018,7 +1037,6 @@ TEST_F(LoadBalancerTest, weighted_randomized) {
         brpc::ServerId id(8888);
         brpc::SocketOptions options;
         options.remote_side = dummy;
-        options.user = new SaveRecycle;
         ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
         ids.emplace_back(id.id);
         id.tag = weight[i];
@@ -1132,6 +1150,7 @@ TEST_F(LoadBalancerTest, weighted_randomized_equal_weight) {
     }
 }
 
+//
 TEST_F(LoadBalancerTest, health_check_no_valid_server) {
     const char* servers[] = { 
             "10.92.115.19:8832", 
@@ -1143,6 +1162,7 @@ TEST_F(LoadBalancerTest, health_check_no_valid_server) {
     lbs.push_back(new brpc::policy::WeightedRoundRobinLoadBalancer);
 
     for (int i = 0; i < (int)lbs.size(); ++i) {
+        LOG(INFO) << "lb=" << i;
         brpc::LoadBalancer* lb = lbs[i];
         std::vector<brpc::ServerId> ids;
         for (size_t i = 0; i < ARRAY_SIZE(servers); ++i) {
@@ -1183,8 +1203,14 @@ TEST_F(LoadBalancerTest, health_check_no_valid_server) {
             brpc::SocketUniquePtr ptr;
             brpc::LoadBalancer::SelectIn in = { 0, false, false, 0u, nullptr };
             brpc::LoadBalancer::SelectOut out(&ptr);
-            // There is no server available
-            ASSERT_EQ(EHOSTDOWN, lb->SelectServer(in, &out));
+            // Both servers are now failing their app-level health check but are
+            // still connected(not logged off). Like Envoy's panic mode, the lb
+            // disregards the health-check state and keeps routing to them
+            // instead of returning EHOSTDOWN, so health-checking can observe
+            // them recovering.
+            ASSERT_EQ(0, lb->SelectServer(in, &out));
+            int port = ptr->remote_side().port;
+            ASSERT_TRUE(port == 8832 || port == 8833);
         }
 
         ASSERT_EQ(0, brpc::Socket::Address(ids[0].id, &ptr));
@@ -1210,22 +1236,905 @@ TEST_F(LoadBalancerTest, health_check_no_valid_server) {
     }
 }
 
-TEST_F(LoadBalancerTest, revived_from_all_failed_sanity) {
+// A load balancer without a cluster-recover policy must never strand traffic
+// on EHOSTDOWN while a usable connection still exists. Mirroring Envoy's panic
+// mode, it "panics" and disregards health status, routing to a server that is
+// merely circuit-broken(mode 0) or failing its app-level health check(mode 1)
+// so that health-checking keeps a trickle of traffic flowing and can observe
+// the cluster recovering. Only servers that are logged off(mode 2) have no
+// usable connection, so they must still yield EHOSTDOWN.
+static void test_panic_no_recover_policy(brpc::LoadBalancer* lb, int mode) {
     const char* servers[] = {
         "10.92.115.19:8832",
         "10.42.122.201:8833",
+        "10.36.150.32:8834",
     };
-    std::unique_ptr<brpc::LoadBalancer> lb;
-    int rand = butil::fast_rand_less_than(2);
-    if (rand == 0) {
-        brpc::policy::RandomizedLoadBalancer rlb;
-        lb.reset(rlb.New("min_working_instances=2 hold_seconds=2"));
-    } else if (rand == 1) {
-        brpc::policy::RoundRobinLoadBalancer rrlb;
-        lb.reset(rrlb.New("min_working_instances=2 hold_seconds=2"));
-    }
-    brpc::SocketUniquePtr ptr[2];
+    std::vector<brpc::SocketUniquePtr> holders;
+    std::vector<brpc::SocketId> sids;
     for (size_t i = 0; i < ARRAY_SIZE(servers); ++i) {
+        butil::EndPoint dummy;
+        ASSERT_EQ(0, str2endpoint(servers[i], &dummy));
+        brpc::ServerId id(8888);
+        id.tag = "50";  // weight for weighted/p2c LBs, ignored by the others
+        brpc::SocketOptions options;
+        options.remote_side = dummy;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
+        brpc::SocketUniquePtr ptr;
+        ASSERT_EQ(0, brpc::Socket::Address(id.id, &ptr));
+        holders.push_back(std::move(ptr));
+        sids.push_back(id.id);
+        ASSERT_TRUE(lb->AddServer(id));
+    }
+
+    brpc::SocketUniquePtr ptr;
+    brpc::LoadBalancer::SelectIn in = { 0, false, false, 0u, nullptr };
+    brpc::LoadBalancer::SelectOut out(&ptr);
+    // Sanity: healthy servers are selectable.
+    ASSERT_EQ(0, lb->SelectServer(in, &out));
+
+    for (auto& h : holders) {
+        if (mode == 0) {
+            h->SetFailed();
+        } else if (mode == 1) {
+            h->_ninflight_app_health_check.store(
+                1, butil::memory_order_relaxed);
+        } else {
+            h->SetLogOff();
+        }
+    }
+
+    if (mode == 2) {
+        // No usable connection remains anywhere.
+        ASSERT_EQ(EHOSTDOWN, lb->SelectServer(in, &out));
+    } else {
+        // Every server is circuit-broken or failing its app-level health
+        // check but still connected: the panic fallback must return one of
+        // them on every selection.
+        for (int i = 0; i < 20; ++i) {
+            ASSERT_EQ(0, lb->SelectServer(in, &out));
+            bool found = false;
+            for (auto sid : sids) {
+                if (sid == ptr->id()) {
+                    found = true;
+                    break;
+                }
+            }
+            ASSERT_TRUE(found);
+        }
+    }
+
+    for (size_t i = 0; i < sids.size(); ++i) {
+        if (mode == 1) {
+            holders[i]->_ninflight_app_health_check.store(
+                0, butil::memory_order_relaxed);
+        }
+        brpc::Socket::SetFailed(sids[i]);
+    }
+}
+
+static void TestPanicSelectionTiers(brpc::LoadBalancer* lb,
+                                   bool pending_app_health_check,
+                                   bool changable_weights,
+                                   size_t healthy_count) {
+    std::vector<brpc::SocketUniquePtr> holders;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (auto& socket : holders) {
+            socket->_ninflight_app_health_check.store(
+                0, butil::memory_order_relaxed);
+            socket->SetFailed();
+        }
+    });
+    size_t unavailable_count = 3 - healthy_count;
+    for (size_t i = 0; i < 3; ++i) {
+        brpc::SocketOptions options;
+        options.main_socket_mode = true;
+        ASSERT_EQ(0, str2endpoint("127.0.0.1", 9000 + i,
+                                 &options.remote_side));
+        brpc::ServerId server;
+        server.tag = "50";
+        ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+        holders.push_back(std::move(socket));
+        ASSERT_TRUE(lb->AddServer(server));
+        if (i < unavailable_count) {
+            if (pending_app_health_check) {
+                holders.back()->_ninflight_app_health_check.store(
+                    1, butil::memory_order_relaxed);
+            } else {
+                holders.back()->SetFailed();
+            }
+        }
+    }
+
+    brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+    ASSERT_NE(nullptr, excluded);
+    auto destroy_excluded = butil::MakeScopeGuard([&] {
+        brpc::ExcludedServers::Destroy(excluded);
+    });
+    brpc::Controller cntl;
+    brpc::LoadBalancer::SelectIn in =
+        {0, changable_weights, true, 0u, nullptr};
+    for (int stage = 0; stage < 3; ++stage) {
+        SCOPED_TRACE(::testing::Message() << "stage=" << stage);
+        if (stage == 1) {
+            excluded->Add(holders.back()->id());
+            in.excluded = excluded;
+        } else if (stage == 2) {
+            for (size_t i = unavailable_count; i < holders.size(); ++i) {
+                excluded->Add(holders[i]->id());
+            }
+        }
+        for (int i = 0; i < 128; ++i) {
+            in.begin_time_us = butil::gettimeofday_us();
+            in.request_code = (uint32_t)(i * 0x9e3779b9u);
+            brpc::SocketUniquePtr selected;
+            brpc::LoadBalancer::SelectOut out(&selected);
+            ASSERT_EQ(0, lb->SelectServer(in, &out));
+            EXPECT_FALSE(selected->Failed());
+            EXPECT_TRUE(selected->IsAvailable());
+            // A healthy non-excluded peer takes precedence over a healthy
+            // excluded peer. Only the latter remains in stage 2 (and in
+            // stage 1 with a single healthy peer).
+            if (stage == 1 && healthy_count == 2) {
+                EXPECT_EQ(holders[unavailable_count]->id(), selected->id());
+            }
+            if (out.need_feedback) {
+                brpc::LoadBalancer::CallInfo info =
+                    {in.begin_time_us, selected->id(), 0, &cntl};
+                lb->Feedback(info);
+            }
+        }
+    }
+
+    // Once every healthy peer logs off, panic may use the remaining
+    // unavailable peers. Logged-off peers never qualify, even in panic.
+    for (size_t i = unavailable_count; i < holders.size(); ++i) {
+        holders[i]->SetLogOff();
+    }
+    brpc::SocketUniquePtr selected;
+    brpc::LoadBalancer::SelectOut out(&selected);
+    in.begin_time_us = butil::gettimeofday_us();
+    ASSERT_EQ(0, lb->SelectServer(in, &out));
+    EXPECT_FALSE(selected->IsLogOff());
+    EXPECT_TRUE(selected->Failed() || !selected->IsAvailable());
+    if (out.need_feedback) {
+        brpc::LoadBalancer::CallInfo info =
+            {in.begin_time_us, selected->id(), 0, &cntl};
+        lb->Feedback(info);
+    }
+    for (size_t i = 0; i < unavailable_count; ++i) {
+        holders[i]->SetLogOff();
+    }
+    ASSERT_EQ(EHOSTDOWN, lb->SelectServer(in, &out));
+}
+
+TEST_F(LoadBalancerTest, panic_selection_prefers_healthy_peers) {
+    for (bool pending_app_health_check : {false, true}) {
+        for (bool changable_weights : {false, true}) {
+            for (size_t healthy_count : {1u, 2u}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "app_health_check=" << pending_app_health_check
+                             << " changable_weights=" << changable_weights
+                             << " healthy_count=" << healthy_count);
+                brpc::policy::RoundRobinLoadBalancer rr;
+                brpc::policy::RandomizedLoadBalancer random;
+                brpc::policy::ConsistentHashingLoadBalancer ch(
+                    brpc::policy::CONS_HASH_LB_MURMUR3);
+                brpc::policy::ConsistentHashingBoundedLoadBalancer ch_bounded(
+                    brpc::policy::CONS_HASH_LB_MURMUR3);
+                brpc::policy::WeightedRoundRobinLoadBalancer wrr;
+                brpc::policy::WeightedRandomizedLoadBalancer wrandom;
+                brpc::policy::LocalityAwareLoadBalancer la;
+                brpc::policy::P2CEwmaLoadBalancer p2c;
+                brpc::LoadBalancer* lbs[] =
+                    {&rr, &random, &ch, &ch_bounded, &wrr, &wrandom, &la, &p2c};
+                const char* names[] = {
+                    "rr", "random", "ch", "ch_bounded", "wrr", "wrandom", "la", "p2c"
+                };
+                for (size_t i = 0; i < ARRAY_SIZE(lbs); ++i) {
+                    SCOPED_TRACE(names[i]);
+                    ASSERT_NO_FATAL_FAILURE(TestPanicSelectionTiers(
+                        lbs[i], pending_app_health_check, changable_weights,
+                        healthy_count));
+                }
+            }
+        }
+    }
+}
+
+static void TestHashingPanicRetryExclusion(brpc::LoadBalancer* lb,
+                                           bool pending_app_health_check,
+                                           bool changable_weights,
+                                           bool expect_feedback) {
+    std::vector<brpc::SocketUniquePtr> holders;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (auto& socket : holders) {
+            socket->_ninflight_app_health_check.store(
+                0, butil::memory_order_relaxed);
+            socket->SetFailed();
+        }
+    });
+    for (int i = 0; i < 3; ++i) {
+        brpc::SocketOptions options;
+        options.main_socket_mode = true;
+        ASSERT_EQ(0, str2endpoint("127.0.0.1", 9300 + i,
+                                 &options.remote_side));
+        brpc::ServerId server;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+        holders.push_back(std::move(socket));
+        ASSERT_TRUE(lb->AddServer(server));
+        if (pending_app_health_check) {
+            holders.back()->_ninflight_app_health_check.store(
+                1, butil::memory_order_relaxed);
+        } else {
+            holders.back()->SetFailed();
+        }
+    }
+
+    brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+    ASSERT_NE(nullptr, excluded);
+    auto destroy_excluded = butil::MakeScopeGuard([&] {
+        brpc::ExcludedServers::Destroy(excluded);
+    });
+    brpc::LoadBalancer::SelectIn in =
+        {0, changable_weights, true, 0x12345678u, excluded};
+    brpc::SocketId primary = brpc::INVALID_SOCKET_ID;
+    for (size_t attempt = 0; attempt <= holders.size(); ++attempt) {
+        SCOPED_TRACE(::testing::Message() << "attempt=" << attempt);
+        brpc::SocketUniquePtr selected;
+        brpc::LoadBalancer::SelectOut out(&selected);
+        ASSERT_EQ(0, lb->SelectServer(in, &out));
+        EXPECT_FALSE(selected->IsLogOff());
+        EXPECT_EQ(expect_feedback, out.need_feedback);
+        if (out.need_feedback) {
+            brpc::LoadBalancer::CallInfo info =
+                {in.begin_time_us, selected->id(), ECONNREFUSED, nullptr};
+            lb->Feedback(info);
+        }
+        if (attempt == 0) {
+            primary = selected->id();
+        }
+        if (attempt < holders.size()) {
+            // A retry with the same hash must try every other peer before
+            // returning to a peer that already failed this RPC attempt.
+            ASSERT_FALSE(excluded->IsExcluded(selected->id()));
+            excluded->Add(selected->id());
+        } else {
+            // Exclusion remains best-effort: once every peer was tried,
+            // retain the original ring preference instead of returning E112.
+            EXPECT_EQ(primary, selected->id());
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, consistent_hashing_panic_retries_avoid_excluded_peers) {
+    for (auto type : {brpc::policy::CONS_HASH_LB_MURMUR3,
+                      brpc::policy::CONS_HASH_LB_MD5,
+                      brpc::policy::CONS_HASH_LB_KETAMA}) {
+        for (bool pending_app_health_check : {false, true}) {
+            for (bool changable_weights : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "type=" << type
+                             << " app_health_check=" << pending_app_health_check
+                             << " changable_weights=" << changable_weights);
+                brpc::policy::ConsistentHashingLoadBalancer ordinary(type);
+                ASSERT_NO_FATAL_FAILURE(TestHashingPanicRetryExclusion(
+                    &ordinary, pending_app_health_check, changable_weights, false));
+                brpc::policy::ConsistentHashingBoundedLoadBalancer bounded(type);
+                ASSERT_NO_FATAL_FAILURE(TestHashingPanicRetryExclusion(
+                    &bounded, pending_app_health_check, changable_weights,
+                    changable_weights));
+            }
+        }
+    }
+}
+
+static void TestPanicRetryExclusion(brpc::LoadBalancer* lb,
+                                   bool pending_app_health_check,
+                                   bool changable_weights,
+                                   bool expect_feedback,
+                                   bool interleave_round_robin_requests) {
+    std::vector<brpc::SocketUniquePtr> holders;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (auto& socket : holders) {
+            socket->_ninflight_app_health_check.store(
+                0, butil::memory_order_relaxed);
+            socket->SetFailed();
+        }
+    });
+    for (int i = 0; i < 3; ++i) {
+        brpc::SocketOptions options;
+        options.main_socket_mode = true;
+        brpc::ServerId server;
+        server.tag = i == 0 ? "1000" : "1";
+        ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+        holders.push_back(std::move(socket));
+        ASSERT_TRUE(lb->AddServer(server));
+        if (pending_app_health_check) {
+            holders.back()->_ninflight_app_health_check.store(
+                1, butil::memory_order_relaxed);
+        } else {
+            ASSERT_EQ(0, holders.back()->SetFailed());
+        }
+    }
+
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(100);
+    for (int round = 0; round < 16; ++round) {
+        SCOPED_TRACE(::testing::Message() << "round=" << round);
+        brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+        ASSERT_NE(nullptr, excluded);
+        auto destroy_excluded = butil::MakeScopeGuard([&] {
+            brpc::ExcludedServers::Destroy(excluded);
+        });
+        for (size_t attempt = 0; attempt <= holders.size(); ++attempt) {
+            SCOPED_TRACE(::testing::Message() << "attempt=" << attempt);
+            brpc::LoadBalancer::SelectIn in =
+                {butil::gettimeofday_us() - 100, changable_weights,
+                 false, 0, excluded};
+            brpc::SocketUniquePtr selected;
+            brpc::LoadBalancer::SelectOut out(&selected);
+            ASSERT_EQ(0, lb->SelectServer(in, &out));
+            EXPECT_FALSE(selected->IsLogOff());
+            EXPECT_TRUE(selected->Failed() || !selected->IsAvailable());
+            EXPECT_EQ(expect_feedback, out.need_feedback);
+            if (out.need_feedback) {
+                brpc::LoadBalancer::CallInfo info =
+                    {in.begin_time_us, selected->id(), ECONNREFUSED, &cntl};
+                lb->Feedback(info);
+            }
+            if (attempt < holders.size()) {
+                ASSERT_FALSE(excluded->IsExcluded(selected->id()));
+                excluded->Add(selected->id());
+            } else {
+                // Once all peers have been tried, exclusion is best-effort.
+                EXPECT_TRUE(excluded->IsExcluded(selected->id()));
+            }
+            if (interleave_round_robin_requests) {
+                // Other RPCs on this worker advance the RR cursor before
+                // the next retry. It must still honor this RPC's exclusions.
+                // Also check that the cursor follows the actual chosen peer.
+                in.excluded = nullptr;
+                brpc::SocketId previous = selected->id();
+                for (int i = 0; i < 2; ++i) {
+                    brpc::SocketUniquePtr other;
+                    brpc::LoadBalancer::SelectOut other_out(&other);
+                    ASSERT_EQ(0, lb->SelectServer(in, &other_out));
+                    EXPECT_FALSE(other_out.need_feedback);
+                    EXPECT_NE(selected->id(), other->id());
+                    EXPECT_NE(previous, other->id());
+                    previous = other->id();
+                }
+            }
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, panic_retries_avoid_excluded_peers) {
+    for (bool pending_app_health_check : {false, true}) {
+        for (bool changable_weights : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "app_health_check=" << pending_app_health_check
+                         << " changable_weights=" << changable_weights);
+            brpc::policy::RoundRobinLoadBalancer rr;
+            brpc::policy::RandomizedLoadBalancer random;
+            brpc::policy::WeightedRoundRobinLoadBalancer wrr;
+            brpc::policy::WeightedRandomizedLoadBalancer wrandom;
+            brpc::policy::LocalityAwareLoadBalancer la;
+            brpc::policy::P2CEwmaLoadBalancer p2c;
+            brpc::LoadBalancer* lbs[] = {&rr, &random, &wrr, &wrandom, &la, &p2c};
+            const char* names[] = {"rr", "random", "wrr", "wrandom", "la", "p2c"};
+            for (size_t i = 0; i < ARRAY_SIZE(lbs); ++i) {
+                SCOPED_TRACE(names[i]);
+                EXPECT_NO_FATAL_FAILURE(TestPanicRetryExclusion(
+                    lbs[i], pending_app_health_check, changable_weights,
+                    changable_weights && i >= 4, i == 0));
+            }
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, weighted_round_robin_panic_preserves_weights) {
+    for (bool pending_app_health_check : {false, true}) {
+        for (bool exclude_all : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "app_health_check=" << pending_app_health_check
+                         << " exclude_all=" << exclude_all);
+            brpc::policy::WeightedRoundRobinLoadBalancer lb;
+            std::vector<brpc::SocketUniquePtr> holders;
+            auto cleanup = butil::MakeScopeGuard([&] {
+                for (auto& socket : holders) {
+                    socket->_ninflight_app_health_check.store(
+                        0, butil::memory_order_relaxed);
+                    socket->SetFailed();
+                }
+            });
+            brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+            ASSERT_NE(nullptr, excluded);
+            auto destroy_excluded = butil::MakeScopeGuard([&] {
+                brpc::ExcludedServers::Destroy(excluded);
+            });
+            const int weights[] = {3, 2, 7};
+            for (int weight : weights) {
+                brpc::SocketOptions options;
+                options.main_socket_mode = true;
+                brpc::ServerId server;
+                server.tag = butil::IntToString(weight);
+                ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+                brpc::SocketUniquePtr socket;
+                ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+                holders.push_back(std::move(socket));
+                ASSERT_TRUE(lb.AddServer(server));
+                if (pending_app_health_check) {
+                    holders.back()->_ninflight_app_health_check.store(
+                        1, butil::memory_order_relaxed);
+                } else {
+                    ASSERT_EQ(0, holders.back()->SetFailed());
+                }
+                if (exclude_all) {
+                    excluded->Add(server.id);
+                }
+            }
+            brpc::LoadBalancer::SelectIn in = {0, false, false, 0, excluded};
+            std::map<brpc::SocketId, int> counts;
+            for (int i = 0; i < 12; ++i) {
+                brpc::SocketUniquePtr selected;
+                brpc::LoadBalancer::SelectOut out(&selected);
+                ASSERT_EQ(0, lb.SelectServer(in, &out));
+                ++counts[selected->id()];
+            }
+            ASSERT_EQ(holders.size(), counts.size());
+            for (size_t i = 0; i < holders.size(); ++i) {
+                EXPECT_EQ(weights[i], counts[holders[i]->id()]);
+            }
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, p2c_panic_preserves_scores_and_feedback) {
+    for (bool pending_app_health_check : {false, true}) {
+        for (bool changable_weights : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "app_health_check=" << pending_app_health_check
+                         << " changable_weights=" << changable_weights);
+            brpc::policy::P2CEwmaLoadBalancer lb;
+            std::vector<brpc::SocketUniquePtr> holders;
+            auto cleanup = butil::MakeScopeGuard([&] {
+                for (auto& socket : holders) {
+                    socket->_ninflight_app_health_check.store(
+                        0, butil::memory_order_relaxed);
+                    socket->SetFailed();
+                }
+            });
+            const char* weights[] = {"1000", "10", "1"};
+            for (const char* weight : weights) {
+                brpc::SocketOptions options;
+                options.main_socket_mode = true;
+                brpc::ServerId server;
+                server.tag = weight;
+                ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+                brpc::SocketUniquePtr socket;
+                ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+                holders.push_back(std::move(socket));
+                ASSERT_TRUE(lb.AddServer(server));
+                if (pending_app_health_check) {
+                    holders.back()->_ninflight_app_health_check.store(
+                        1, butil::memory_order_relaxed);
+                } else {
+                    ASSERT_EQ(0, holders.back()->SetFailed());
+                }
+            }
+            brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+            ASSERT_NE(nullptr, excluded);
+            auto destroy_excluded = butil::MakeScopeGuard([&] {
+                brpc::ExcludedServers::Destroy(excluded);
+            });
+            const size_t expected[] = {0, 1, 2, 0};
+            int inflight[] = {0, 0, 0};
+            std::vector<brpc::LoadBalancer::CallInfo> calls;
+            std::vector<std::shared_ptr<
+                brpc::policy::P2CEwmaLoadBalancer::NodeStat>> stats;
+            {
+                butil::DoublyBufferedData<
+                    brpc::policy::P2CEwmaLoadBalancer::Servers>::ScopedPtr servers;
+                ASSERT_EQ(0, lb._db_servers.Read(&servers));
+                for (const auto& socket : holders) {
+                    const size_t* pos = servers->server_map.seek(socket->id());
+                    ASSERT_NE(nullptr, pos);
+                    stats.push_back(servers->server_list[*pos].stat);
+                }
+            }
+            for (size_t index : expected) {
+                brpc::LoadBalancer::SelectIn in =
+                    {butil::gettimeofday_us() - 1000, changable_weights,
+                     false, 0, excluded};
+                brpc::SocketUniquePtr selected;
+                brpc::LoadBalancer::SelectOut out(&selected);
+                ASSERT_EQ(0, lb.SelectServer(in, &out));
+                // Lowest score wins within each exclusion tier, including
+                // when every peer is excluded and calls remain outstanding.
+                ASSERT_EQ(holders[index]->id(), selected->id());
+                ASSERT_EQ(changable_weights, out.need_feedback);
+                excluded->Add(selected->id());
+                if (out.need_feedback) {
+                    ++inflight[index];
+                    calls.push_back({in.begin_time_us, selected->id(), 0, nullptr});
+                }
+                for (size_t i = 0; i < holders.size(); ++i) {
+                    EXPECT_EQ(inflight[i], stats[i]->inflight.load(
+                        butil::memory_order_relaxed));
+                }
+            }
+            for (const auto& call : calls) {
+                lb.Feedback(call);
+            }
+            for (const auto& stat : stats) {
+                EXPECT_EQ(0, stat->inflight.load(butil::memory_order_relaxed));
+            }
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, locality_aware_fallback_accounts_for_inflight_and_latency) {
+    // Healthy excluded peers and panic peers both bypass weighted selection.
+    for (int mode = 0; mode < 5; ++mode) {
+        for (bool changable_weights : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "mode=" << mode
+                         << " changable_weights=" << changable_weights);
+            brpc::policy::LocalityAwareLoadBalancer lb;
+            brpc::SocketOptions options;
+            options.main_socket_mode = true;
+            brpc::ServerId server;
+            ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+            brpc::SocketUniquePtr socket;
+            ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+            auto cleanup = butil::MakeScopeGuard([&] {
+                socket->_ninflight_app_health_check.store(0, butil::memory_order_relaxed);
+                socket->SetFailed();
+            });
+            ASSERT_TRUE(lb.AddServer(server));
+            brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(1);
+            ASSERT_NE(nullptr, excluded);
+            auto destroy_excluded = butil::MakeScopeGuard([&] {
+                brpc::ExcludedServers::Destroy(excluded);
+            });
+            if (mode == 0 || mode >= 3) {
+                excluded->Add(server.id);
+            }
+            if (mode == 1 || mode == 3) {
+                socket->SetFailed();
+            } else if (mode == 2 || mode == 4) {
+                socket->_ninflight_app_health_check.store(1, butil::memory_order_relaxed);
+            }
+            brpc::policy::LocalityAwareLoadBalancer::Weight* weight;
+            {
+                butil::DoublyBufferedData<
+                    brpc::policy::LocalityAwareLoadBalancer::Servers>::ScopedPtr servers;
+                ASSERT_EQ(0, lb._db_servers.Read(&servers));
+                weight = servers->weight_tree[0].weight;
+            }
+            int64_t begin = butil::gettimeofday_us() - 1000;
+            for (int i = 0; i < 2; ++i) {
+                brpc::SocketUniquePtr selected;
+                brpc::LoadBalancer::SelectIn in =
+                    {begin + i, changable_weights, false, 0, excluded};
+                brpc::LoadBalancer::SelectOut out(&selected);
+                ASSERT_EQ(0, lb.SelectServer(in, &out));
+                EXPECT_EQ(server.id, selected->id());
+                ASSERT_EQ(changable_weights, out.need_feedback);
+                EXPECT_EQ(changable_weights ? i + 1 : 0, weight->_begin_time_count);
+            }
+            if (changable_weights) {
+                EXPECT_EQ(begin * 2 + 1, weight->_begin_time_sum);
+                for (int i = 0; i < 2; ++i) {
+                    brpc::LoadBalancer::CallInfo info =
+                        {begin + i, server.id, 0, nullptr};
+                    lb.Feedback(info);
+                    EXPECT_EQ(1 - i, weight->_begin_time_count);
+                }
+                EXPECT_EQ(0, weight->_begin_time_sum);
+                EXPECT_EQ(2u, weight->_time_q.size());
+                EXPECT_GT(weight->_avg_latency, 0);
+                EXPECT_EQ(weight->volatile_value(),
+                          lb._total.load(butil::memory_order_relaxed));
+            } else {
+                EXPECT_TRUE(weight->_time_q.empty());
+            }
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, bounded_hashing_panic_and_excluded_feedback) {
+    // Exercise healthy excluded peers, failed peers, and peers awaiting an
+    // application health check with the same hash key and outstanding calls.
+    for (int mode = 0; mode < 3; ++mode) {
+        for (bool changable_weights : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "mode=" << mode
+                         << " changable_weights=" << changable_weights);
+            brpc::policy::ConsistentHashingBoundedLoadBalancer lb(
+                brpc::policy::CONS_HASH_LB_MURMUR3);
+            ASSERT_TRUE(lb.SetParameters("load_factor=1.25"));
+            std::vector<brpc::SocketUniquePtr> holders;
+            auto cleanup = butil::MakeScopeGuard([&] {
+                for (auto& socket : holders) {
+                    socket->_ninflight_app_health_check.store(
+                        0, butil::memory_order_relaxed);
+                    socket->SetFailed();
+                }
+            });
+            brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(3);
+            ASSERT_NE(nullptr, excluded);
+            auto destroy_excluded = butil::MakeScopeGuard([&] {
+                brpc::ExcludedServers::Destroy(excluded);
+            });
+            for (size_t i = 0; i < 3; ++i) {
+                brpc::SocketOptions options;
+                options.main_socket_mode = true;
+                ASSERT_EQ(0, str2endpoint("127.0.0.1", 9100 + i,
+                                         &options.remote_side));
+                brpc::ServerId server;
+                ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+                brpc::SocketUniquePtr socket;
+                ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+                holders.push_back(std::move(socket));
+                ASSERT_TRUE(lb.AddServer(server));
+                excluded->Add(server.id);
+            }
+
+            brpc::LoadBalancer::SelectIn in =
+                {0, false, true, 0x12345678u, nullptr};
+            brpc::SocketUniquePtr selected;
+            brpc::LoadBalancer::SelectOut initial_out(&selected);
+            ASSERT_EQ(0, lb.SelectServer(in, &initial_out));
+            brpc::SocketId primary = selected->id();
+            for (auto& socket : holders) {
+                if (mode == 1) {
+                    socket->SetFailed();
+                } else if (mode == 2) {
+                    socket->_ninflight_app_health_check.store(
+                        1, butil::memory_order_relaxed);
+                }
+            }
+            in.changable_weights = changable_weights;
+            in.excluded = excluded;
+            std::map<brpc::SocketId, int> outstanding;
+            for (int i = 0; i < 3; ++i) {
+                brpc::LoadBalancer::SelectOut out(&selected);
+                ASSERT_EQ(0, lb.SelectServer(in, &out));
+                ASSERT_EQ(changable_weights, out.need_feedback);
+                EXPECT_FALSE(selected->IsLogOff());
+                if (mode == 0 && changable_weights && i == 1) {
+                    // All peers are excluded, but the primary's first call
+                    // already fills its capacity. Overflow to a successor.
+                    EXPECT_NE(primary, selected->id());
+                } else if (mode != 0 || !changable_weights || i == 0) {
+                    EXPECT_EQ(primary, selected->id());
+                }
+                if (out.need_feedback) {
+                    ++outstanding[selected->id()];
+                }
+                EXPECT_EQ(changable_weights ? i + 1 : 0,
+                          lb._total_inflight.load(butil::memory_order_relaxed));
+            }
+            {
+                butil::DoublyBufferedData<
+                    brpc::policy::ConsistentHashingBoundedLoadBalancer::LoadMap>::ScopedPtr loads;
+                ASSERT_EQ(0, lb._db_load_map.Read(&loads));
+                for (const auto& socket : holders) {
+                    const auto* load = loads->seek(socket->id());
+                    ASSERT_NE(nullptr, load);
+                    EXPECT_EQ(outstanding[socket->id()],
+                              (*load)->inflight.load(butil::memory_order_relaxed));
+                }
+            }
+            for (const auto& entry : outstanding) {
+                for (int i = 0; i < entry.second; ++i) {
+                    brpc::LoadBalancer::CallInfo info =
+                        {0, entry.first, 0, nullptr};
+                    lb.Feedback(info);
+                }
+            }
+            EXPECT_EQ(0, lb._total_inflight.load(butil::memory_order_relaxed));
+            {
+                butil::DoublyBufferedData<
+                    brpc::policy::ConsistentHashingBoundedLoadBalancer::LoadMap>::ScopedPtr loads;
+                ASSERT_EQ(0, lb._db_load_map.Read(&loads));
+                for (const auto& socket : holders) {
+                    const auto* load = loads->seek(socket->id());
+                    ASSERT_NE(nullptr, load);
+                    EXPECT_EQ(0, (*load)->inflight.load(butil::memory_order_relaxed));
+                }
+            }
+
+            // A reused output pointer must not hide the absence of candidates.
+            for (auto& socket : holders) {
+                socket->SetLogOff();
+            }
+            brpc::LoadBalancer::SelectOut out(&selected);
+            EXPECT_EQ(EHOSTDOWN, lb.SelectServer(in, &out));
+            EXPECT_FALSE(out.need_feedback);
+            EXPECT_EQ(0, lb._total_inflight.load(butil::memory_order_relaxed));
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, bounded_hashing_prefers_non_excluded_fallback) {
+    brpc::policy::ConsistentHashingBoundedLoadBalancer lb(
+        brpc::policy::CONS_HASH_LB_MURMUR3);
+    ASSERT_TRUE(lb.SetParameters("load_factor=1.25"));
+    std::vector<brpc::SocketUniquePtr> holders;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (auto& socket : holders) {
+            socket->SetFailed();
+        }
+    });
+    for (size_t i = 0; i < 3; ++i) {
+        brpc::SocketOptions options;
+        options.main_socket_mode = true;
+        ASSERT_EQ(0, str2endpoint("127.0.0.1", 9200 + i,
+                                 &options.remote_side));
+        brpc::ServerId server;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+        holders.push_back(std::move(socket));
+        ASSERT_TRUE(lb.AddServer(server));
+    }
+
+    brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(1);
+    ASSERT_NE(nullptr, excluded);
+    auto destroy_excluded = butil::MakeScopeGuard([&] {
+        brpc::ExcludedServers::Destroy(excluded);
+    });
+    excluded->Add(holders[1]->id());
+    holders[2]->SetFailed();
+    // Capacity is ceil(1.25 * (10 + 1) / 3) = 5. The first peer is full,
+    // but still preferable to the empty excluded peer and the failed peer.
+    {
+        butil::DoublyBufferedData<
+            brpc::policy::ConsistentHashingBoundedLoadBalancer::LoadMap>::ScopedPtr loads;
+        ASSERT_EQ(0, lb._db_load_map.Read(&loads));
+        auto* load = loads->seek(holders[0]->id());
+        ASSERT_NE(nullptr, load);
+        (*load)->inflight.store(10, butil::memory_order_relaxed);
+        lb._total_inflight.store(10, butil::memory_order_relaxed);
+    }
+    std::map<brpc::SocketId, uint32_t> request_codes;
+    {
+        butil::DoublyBufferedData<std::vector<
+            brpc::policy::ConsistentHashingLoadBalancer::Node> >::ScopedPtr ring;
+        ASSERT_EQ(0, lb._db_hash_ring.Read(&ring));
+        for (const auto& node : *ring) {
+            request_codes.emplace(node.server_sock.id, node.hash);
+        }
+    }
+    ASSERT_EQ(holders.size(), request_codes.size());
+    // Start at each healthy peer to cover both replacing an excluded
+    // candidate and retaining a non-excluded candidate encountered first.
+    for (size_t start = 0; start < 2; ++start) {
+        for (bool changable_weights : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "start=" << start
+                         << " changable_weights=" << changable_weights);
+            brpc::LoadBalancer::SelectIn in = {
+                0, changable_weights, true,
+                request_codes.at(holders[start]->id()), excluded
+            };
+            brpc::SocketUniquePtr selected;
+            brpc::LoadBalancer::SelectOut out(&selected);
+            ASSERT_EQ(0, lb.SelectServer(in, &out));
+            EXPECT_EQ(holders[0]->id(), selected->id());
+            EXPECT_EQ(changable_weights, out.need_feedback);
+            EXPECT_EQ(changable_weights ? 11 : 10,
+                      lb._total_inflight.load(butil::memory_order_relaxed));
+            if (out.need_feedback) {
+                brpc::LoadBalancer::CallInfo info =
+                    {0, selected->id(), 0, nullptr};
+                lb.Feedback(info);
+            }
+            EXPECT_EQ(10, lb._total_inflight.load(butil::memory_order_relaxed));
+        }
+    }
+}
+
+TEST_F(LoadBalancerTest, panic_no_recover_policy) {
+    // mode 0: circuit-broken, 1: app-level health check failing, 2: logged off.
+    for (int mode = 0; mode <= 2; ++mode) {
+        brpc::policy::RoundRobinLoadBalancer rr;
+        test_panic_no_recover_policy(&rr, mode);
+        brpc::policy::RandomizedLoadBalancer rand;
+        test_panic_no_recover_policy(&rand, mode);
+        brpc::policy::P2CEwmaLoadBalancer p2c;
+        test_panic_no_recover_policy(&p2c, mode);
+        brpc::policy::LocalityAwareLoadBalancer la;
+        test_panic_no_recover_policy(&la, mode);
+    }
+}
+
+// Consistent hashing needs a request code and walks the hash ring, but its
+// panic fallback is the same as the others: circuit-broken servers are still
+// routed to, logged-off servers are not.
+TEST_F(LoadBalancerTest, panic_consistent_hashing) {
+    const char* servers[] = {
+        "10.92.115.19:8833",
+        "10.42.108.25:8833",
+        "10.36.150.32:8833",
+    };
+    for (int mode = 0; mode <= 2; ++mode) {
+        brpc::policy::ConsistentHashingLoadBalancer chlb(
+            brpc::policy::CONS_HASH_LB_MURMUR3);
+        std::vector<brpc::SocketUniquePtr> holders;
+        std::vector<brpc::SocketId> sids;
+        for (size_t i = 0; i < ARRAY_SIZE(servers); ++i) {
+            butil::EndPoint dummy;
+            ASSERT_EQ(0, str2endpoint(servers[i], &dummy));
+            brpc::ServerId id(8888);
+            brpc::SocketOptions options;
+            options.remote_side = dummy;
+            ASSERT_EQ(0, brpc::Socket::Create(options, &id.id));
+            brpc::SocketUniquePtr ptr;
+            ASSERT_EQ(0, brpc::Socket::Address(id.id, &ptr));
+            holders.push_back(std::move(ptr));
+            sids.push_back(id.id);
+            chlb.AddServer(id);
+        }
+
+        brpc::SocketUniquePtr ptr;
+        brpc::LoadBalancer::SelectIn in = { 0, false, true, 0x12345678u, nullptr };
+        brpc::LoadBalancer::SelectOut out(&ptr);
+        ASSERT_EQ(0, chlb.SelectServer(in, &out));
+
+        for (auto& h : holders) {
+            if (mode == 0) {
+                h->SetFailed();
+            } else if (mode == 1) {
+                h->_ninflight_app_health_check.store(
+                    1, butil::memory_order_relaxed);
+            } else {
+                h->SetLogOff();
+            }
+        }
+
+        if (mode == 2) {
+            ASSERT_EQ(EHOSTDOWN, chlb.SelectServer(in, &out));
+        } else {
+            for (int i = 0; i < 20; ++i) {
+                in.request_code = (uint32_t)(0x12345678u + i * 0x9e3779b9u);
+                ASSERT_EQ(0, chlb.SelectServer(in, &out));
+                bool found = false;
+                for (auto sid : sids) {
+                    if (sid == ptr->id()) {
+                        found = true;
+                        break;
+                    }
+                }
+                ASSERT_TRUE(found);
+            }
+        }
+
+        for (size_t i = 0; i < sids.size(); ++i) {
+            if (mode == 1) {
+                holders[i]->_ninflight_app_health_check.store(
+                    0, butil::memory_order_relaxed);
+            }
+            brpc::Socket::SetFailed(sids[i]);
+        }
+    }
+}
+
+
+void test_revived_from_all_failed_sanity(const brpc::LoadBalancer& lb_in,
+                                         const char* servers[], size_t num_servers) {
+    std::unique_ptr<brpc::LoadBalancer> lb(lb_in.New("min_working_instances=2 hold_seconds=2"));
+    brpc::SocketUniquePtr ptr[2];
+    for (size_t i = 0; i < num_servers; ++i) {
         butil::EndPoint dummy;
         ASSERT_EQ(0, str2endpoint(servers[i], &dummy));
         brpc::SocketOptions options;
@@ -1281,6 +2190,33 @@ TEST_F(LoadBalancerTest, revived_from_all_failed_sanity) {
     for (int i = 0; i < 10; ++i) {
         ASSERT_EQ(0, lb->SelectServer(in, &out));
     }
+}
+
+TEST_F(LoadBalancerTest, revived_from_all_failed_sanity) {
+    const char* servers[] = {
+        "10.92.115.19:8832",
+        "10.42.122.201:8833",
+    };
+    brpc::LoadBalancer* lb = NULL;
+    int rand = butil::fast_rand_less_than(2);
+    if (rand == 0) {
+        brpc::policy::RandomizedLoadBalancer rlb;
+        lb = rlb.New("min_working_instances=2 hold_seconds=2");
+    } else if (rand == 1) {
+        brpc::policy::RoundRobinLoadBalancer rrlb;
+        lb = rrlb.New("min_working_instances=2 hold_seconds=2");
+    }
+    size_t num_servers = ARRAY_SIZE(servers);
+    for (size_t i = 0; i < num_servers; ++i) {
+        if (rand == 0) {
+            brpc::policy::RandomizedLoadBalancer rlb;
+            test_revived_from_all_failed_sanity(rlb, servers, num_servers);
+        } else if (rand == 1) {
+            brpc::policy::RoundRobinLoadBalancer rrlb;
+            test_revived_from_all_failed_sanity(rrlb, servers, num_servers);
+        }
+    }
+
 }
 
 #ifndef BUTIL_USE_ASAN
@@ -1508,7 +2444,7 @@ TEST_F(LoadBalancerTest, la_selection_too_long) {
     brpc::LoadBalancer::SelectIn in = { 0, false, false, 0u, nullptr };
     brpc::SocketUniquePtr ptr;
     brpc::LoadBalancer::SelectOut out(&ptr);
-    ASSERT_EQ(EHOSTDOWN, lb.SelectServer(in, &out));
+    ASSERT_EQ(0, lb.SelectServer(in, &out));
 }
 
 } //namespace

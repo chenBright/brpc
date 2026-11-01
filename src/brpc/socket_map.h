@@ -79,8 +79,9 @@ struct SocketMapKeyHasher {
 // The corresponding SocketId is written to `*id'. If this function returns
 // successfully, SocketMapRemove() MUST be called when the Socket is not needed.
 // Return 0 on success, -1 otherwise.
-int SocketMapInsert(const SocketMapKey& key, SocketId* id,
-                    SocketOptions& opt);
+int SocketMapInsert(const SocketMapKey& key, SocketId* id, const SocketOptions& options);
+// Keep the original exported overload for existing binary callers.
+int SocketMapInsert(const SocketMapKey& key, SocketId* id, SocketOptions& options);
 
 inline int SocketMapInsert(const SocketMapKey& key, SocketId* id,
                     const std::shared_ptr<SocketSSLContext>& ssl_ctx,
@@ -170,6 +171,8 @@ public:
     SocketMap();
     ~SocketMap();
     int Init(const SocketMapOptions&);
+    int Insert(const SocketMapKey& key, SocketId* id, const SocketOptions& options);
+    int Insert(const SocketMapKey& key, SocketId* id, SocketOptions& options);
     int Insert(const SocketMapKey& key, SocketId* id,
                const std::shared_ptr<SocketSSLContext>& ssl_ctx,
                SocketMode socket_mode,
@@ -192,7 +195,6 @@ public:
         HealthCheckOption hc_option;
         return Insert(key, id, empty_ptr, SOCKET_MODE_TCP, hc_option);
     }
-    int Insert(const SocketMapKey& key, SocketId* id, SocketOptions& opt);
 
     void Remove(const SocketMapKey& key, SocketId expected_id);
     int Find(const SocketMapKey& key, SocketId* id);

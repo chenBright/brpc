@@ -44,8 +44,20 @@ inline void Socket::SetLogOff() {
 }
 
 inline bool Socket::IsAvailable() const {
-    return !_logoff_flag.load(butil::memory_order_relaxed) &&
-        (_ninflight_app_health_check.load(butil::memory_order_relaxed) == 0);
+    // Availability must honor an in-flight app-level health check even for a
+    // main socket(single-server channels run in main_socket_mode). While such
+    // a check is pending the server's app-health is unconfirmed(or actively
+    // failing and being retried), so normal selection skips it and lets the
+    // health-check probe drive recovery. Panic fallback only excludes sockets
+    // that are IsLogOff(), so circuit-broken servers still receive a trickle
+    // of traffic. Keeping the app-health gate here does not weaken panic.
+    return !IsLogOff() &&
+           _ninflight_app_health_check.load(butil::memory_order_relaxed) == 0;
+}
+
+inline bool Socket::IsLogOff() const {
+    return _logoff_flag.load(butil::memory_order_relaxed) ||
+           IsMainSocketRetired();
 }
 
 static const uint32_t EOF_FLAG = (1 << 31);
@@ -142,7 +154,7 @@ inline bool Socket::ValidFileDescriptor(int fd) {
 }
 
 inline Socket::SharedPart* Socket::GetSharedPart() const {
-    return _shared_part.load(butil::memory_order_consume);
+    return _shared_part.load(butil::memory_order_acquire);
 }
 
 inline Socket::SharedPart* Socket::GetOrNewSharedPart() {

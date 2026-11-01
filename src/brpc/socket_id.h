@@ -34,6 +34,15 @@ typedef VRefId SocketId;
 
 const SocketId INVALID_SOCKET_ID = INVALID_VREF_ID;
 
+// Per-attempt circuit-breaker feedback identity. A cached sub-socket must not
+// carry this token: concurrent RPCs can belong to different recovery epochs.
+struct SocketFeedbackToken {
+    SocketFeedbackToken() : main_socket_id(INVALID_SOCKET_ID), epoch(0) {}
+    SocketFeedbackToken(SocketId id, uint64_t e) : main_socket_id(id), epoch(e) {}
+    SocketId main_socket_id;
+    uint64_t epoch;
+};
+
 class Socket;
 
 extern void DereferenceSocket(Socket*);

@@ -180,29 +180,76 @@ int WeightedRoundRobinLoadBalancer::SelectServer(const SelectIn& in, SelectOut* 
     TLS tls_temp = tls;
     uint64_t remain_weight = s->weight_sum;
     size_t remain_servers = s->server_list.size();
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    TLS tls_panic = tls;
+    TLS tls_excluded_panic = tls;
+    TLS tls_excluded = tls;
     while (remain_servers > 0) {
         SocketId server_id = GetServerInNextStride(s->server_list, filter, tls_temp);
-        if ((remain_servers == 1 // always take last chance
-                || !ExcludedServers::IsExcluded(in.excluded, server_id))
-            && Socket::Address(server_id, out->ptr) == 0
-            && (*out->ptr)->IsAvailable()) {
-            // update tls.
-            tls.remain_server = tls_temp.remain_server;
-            tls.position = tls_temp.position;
-            return 0;
-        } else {
-            // Skip this invalid server. We need calculate a new stride for server selection.
-            if (--remain_servers == 0) {
-                break;
+        int rc = Socket::AddressFailedAsWell(server_id, &ptr);
+        if (rc != -1 && !ptr->IsLogOff()) {
+            if (!ptr->Failed() && ptr->IsAvailable()) {
+                if (!ExcludedServers::IsExcluded(in.excluded, server_id)) {
+                    // An available server is found.
+                    *out->ptr = std::move(ptr);
+                    tls.remain_server = tls_temp.remain_server;
+                    tls.position = tls_temp.position;
+                    return 0;
+                }
+                if (excluded_ptr == nullptr) {
+                    ptr->ReAddress(&excluded_ptr);
+                    tls_excluded.remain_server = tls_temp.remain_server;
+                    tls_excluded.position = tls_temp.position;
+                }
+            } else if (excluded_ptr == nullptr && panic_ptr == nullptr) {
+                if (!ExcludedServers::IsExcluded(in.excluded, server_id)) {
+                    ptr->ReAddress(&panic_ptr);
+                    tls_panic.remain_server = tls_temp.remain_server;
+                    tls_panic.position = tls_temp.position;
+                } else if (excluded_panic_ptr == nullptr) {
+                    ptr->ReAddress(&excluded_panic_ptr);
+                    tls_excluded_panic.remain_server = tls_temp.remain_server;
+                    tls_excluded_panic.position = tls_temp.position;
+                }
             }
-            filter.emplace(server_id);
-            remain_weight -= (s->server_list[s->server_map.at(server_id)]).weight;
-            // Select from beginning status.
-            tls_temp.stride = GetStride(remain_weight, remain_servers);
-            tls_temp.position = tls.position;
-            tls_temp.remain_server = tls.remain_server;
         }
+
+        // Skip this invalid server. We need calculate a new stride for server selection.
+        if (--remain_servers == 0) {
+            break;
+        }
+        filter.emplace(server_id);
+        // TODO: avoid this map lookup by reading the weight from Server directly.
+        remain_weight -= s->server_list[s->server_map.at(server_id)].weight;
+        // Select from beginning status.
+        tls_temp.stride = GetStride(remain_weight, remain_servers);
+        tls_temp.position = tls.position;
+        tls_temp.remain_server = tls.remain_server;
     }
+
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        *out->ptr = std::move(excluded_ptr);
+        tls.remain_server = tls_excluded.remain_server;
+        tls.position = tls_excluded.position;
+        return 0;
+    }
+    if (panic_ptr != nullptr) {
+        *out->ptr = std::move(panic_ptr);
+        tls.remain_server = tls_panic.remain_server;
+        tls.position = tls_panic.position;
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        *out->ptr = std::move(excluded_panic_ptr);
+        tls.remain_server = tls_excluded_panic.remain_server;
+        tls.position = tls_excluded_panic.position;
+        return 0;
+    }
+    // All servers are log off.
     return EHOSTDOWN;
 }
 

@@ -24,6 +24,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include "butil/macros.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/time.h"
 #include "brpc/socket.h"
 #include "brpc/controller.h"
@@ -283,6 +284,96 @@ TEST_F(P2CEwmaLoadBalancerTest, excluded_servers) {
     brpc::SocketUniquePtr ptr;
     ASSERT_EQ(0, Select(&ptr, nullptr, excluded));
     brpc::ExcludedServers::Destroy(excluded);
+}
+
+TEST_F(P2CEwmaLoadBalancerTest, full_scan_reaches_only_routable_peer) {
+    for (const char* params : {"choices=2", "choices=64"}) {
+        for (size_t n : {1u, 6u, 7u}) {
+            // Normal selection, healthy excluded fallback, failed panic,
+            // and application-health-check panic all must visit every peer.
+            for (int mode = 0; mode < 4; ++mode) {
+                SCOPED_TRACE(::testing::Message()
+                             << params << " n=" << n << " mode=" << mode);
+                brpc::policy::P2CEwmaLoadBalancer* lb = _lb->New(params);
+                ASSERT_NE(nullptr, lb);
+                auto destroy_lb = butil::MakeScopeGuard([&] { lb->Destroy(); });
+                std::vector<brpc::SocketUniquePtr> holders;
+                auto cleanup = butil::MakeScopeGuard([&] {
+                    for (auto& socket : holders) {
+                        socket->_ninflight_app_health_check.store(
+                            0, butil::memory_order_relaxed);
+                        socket->SetFailed();
+                    }
+                });
+                brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(1);
+                ASSERT_NE(nullptr, excluded);
+                auto destroy_excluded = butil::MakeScopeGuard([&] {
+                    brpc::ExcludedServers::Destroy(excluded);
+                });
+                for (size_t i = 0; i < n; ++i) {
+                    brpc::SocketOptions options;
+                    options.main_socket_mode = true;
+                    brpc::ServerId server;
+                    ASSERT_EQ(0, brpc::Socket::Create(options, &server.id));
+                    brpc::SocketUniquePtr socket;
+                    ASSERT_EQ(0, brpc::Socket::Address(server.id, &socket));
+                    holders.push_back(std::move(socket));
+                    ASSERT_TRUE(lb->AddServer(server));
+                    if (i != n / 2) {
+                        holders.back()->SetLogOff();
+                    } else if (mode == 1) {
+                        excluded->Add(server.id);
+                    } else if (mode == 2) {
+                        ASSERT_EQ(0, holders.back()->SetFailed());
+                    } else if (mode == 3) {
+                        holders.back()->_ninflight_app_health_check.store(
+                            1, butil::memory_order_relaxed);
+                    }
+                }
+                for (int i = 0; i < 64; ++i) {
+                    brpc::LoadBalancer::SelectIn in =
+                        {butil::gettimeofday_us(), false, false, 0, excluded};
+                    brpc::SocketUniquePtr selected;
+                    brpc::LoadBalancer::SelectOut out(&selected);
+                    ASSERT_EQ(0, lb->SelectServer(in, &out));
+                    ASSERT_EQ(holders[n / 2]->id(), selected->id());
+                    EXPECT_FALSE(out.need_feedback);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(P2CEwmaLoadBalancerTest, excluded_fallback_varies_first_peer) {
+    std::vector<brpc::ServerId> ids;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (const auto& id : ids) {
+            brpc::Socket::SetFailed(id.id);
+        }
+    });
+    brpc::ExcludedServers* excluded = brpc::ExcludedServers::Create(6);
+    ASSERT_NE(nullptr, excluded);
+    auto destroy_excluded = butil::MakeScopeGuard([&] {
+        brpc::ExcludedServers::Destroy(excluded);
+    });
+    for (int i = 0; i < 6; ++i) {
+        char addr[32];
+        snprintf(addr, sizeof(addr), "127.0.0.1:%d", 7910 + i);
+        ids.push_back(CreateServer(addr));
+        ASSERT_TRUE(_lb->AddServer(ids.back()));
+        excluded->Add(ids.back().id);
+    }
+    std::map<brpc::SocketId, size_t> counts;
+    brpc::LoadBalancer::SelectIn in = {0, false, false, 0, excluded};
+    for (int i = 0; i < 512; ++i) {
+        brpc::SocketUniquePtr selected;
+        brpc::LoadBalancer::SelectOut out(&selected);
+        ASSERT_EQ(0, _lb->SelectServer(in, &out));
+        ++counts[selected->id()];
+    }
+    // Exclusion is best-effort, but the fallback must not always start at
+    // the first member and concentrate all requests on it.
+    EXPECT_EQ(ids.size(), counts.size());
 }
 
 TEST_F(P2CEwmaLoadBalancerTest, invalid_parameters) {

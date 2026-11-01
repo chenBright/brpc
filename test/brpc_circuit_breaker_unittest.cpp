@@ -218,6 +218,28 @@ TEST_F(CircuitBreakerTest, should_isolate) {
     }
 }
 
+TEST_F(CircuitBreakerTest, broken_reflects_state) {
+    // A fresh breaker is not broken.
+    EXPECT_FALSE(_circuit_breaker.broken());
+
+    // MarkAsBroken() flips the state and broken() must observe it. This is the
+    // predicate Socket::FeedbackCircuitBreaker() checks to skip feeding a
+    // circuit-broken(panic-routed) socket back into the breaker.
+    _circuit_breaker.MarkAsBroken();
+    EXPECT_TRUE(_circuit_breaker.broken());
+
+    // While broken, OnCallEnd() short-circuits to false even for a successful
+    // call and does not clear the broken state, so the feedback carries no
+    // information and would only trigger a redundant SetFailed(). Recovery must
+    // come from Reset()(driven by health-checking), which is why the panic path
+    // must not rely on feedback to revive the node.
+    EXPECT_FALSE(_circuit_breaker.OnCallEnd(kErrorCodeForSucc, kLatency));
+    EXPECT_TRUE(_circuit_breaker.broken());
+
+    _circuit_breaker.Reset();
+    EXPECT_FALSE(_circuit_breaker.broken());
+}
+
 TEST_F(CircuitBreakerTest, should_isolate_with_half_open) {
     std::vector<pthread_t> thread_list;
     std::vector<std::unique_ptr<FeedbackControl>> fc_list;

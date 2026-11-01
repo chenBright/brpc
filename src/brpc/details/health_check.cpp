@@ -31,16 +31,16 @@ namespace brpc {
 // Declared at socket.cpp
 extern SocketVarsCollector* g_vars;
 
-class HealthCheckChannel : public brpc::Channel {
+class HealthCheckChannel : public Channel {
 public:
-    HealthCheckChannel() {}
-    ~HealthCheckChannel() {}
+    HealthCheckChannel() = default;
+    ~HealthCheckChannel() override = default;
 
     int Init(SocketId id, const ChannelOptions* options);
 };
 
 int HealthCheckChannel::Init(SocketId id, const ChannelOptions* options) {
-    brpc::GlobalInitializeOrDie();
+    GlobalInitializeOrDie();
     if (InitChannelOptions(options) != 0) {
         return -1;
     }
@@ -53,7 +53,7 @@ public:
     virtual void Run();
 
     HealthCheckChannel channel;
-    brpc::Controller cntl;
+    Controller cntl;
     SocketId id;
     int64_t interval_s;
     int64_t last_check_time_ms;
@@ -79,7 +79,7 @@ void HealthCheckManager::StartCheck(SocketId id, int64_t check_interval_s) {
     done->id = id;
     done->interval_s = check_interval_s;
     done->hc_option = ptr->_hc_option;
-    brpc::ChannelOptions options;
+    ChannelOptions options;
     options.protocol = PROTOCOL_HTTP;
     options.max_retry = 0;
     options.timeout_ms =
@@ -113,20 +113,20 @@ void OnAppHealthCheckDone::Run() {
                 << " was abandoned during health checking";
         return;
     }
-    if (!cntl.Failed() || ptr->Failed()) {
+    if (!cntl.Failed() || ptr->Failed() || ptr->IsLogOff() || !ptr->HCEnabled()) {
         LOG_IF(INFO, !cntl.Failed()) << "Succeeded to call "
             << ptr->remote_side() << hc_option.health_check_path;
-        // if ptr->Failed(), previous SetFailed would trigger next round
-        // of hc, just return here.
-        ptr->_ninflight_app_health_check.fetch_sub(
-                    1, butil::memory_order_relaxed);
+        // SetFailed starts another health-check round. Retirement may leave
+        // a main socket's version live, so Failed() alone cannot stop retries
+        // of the EHOSTDOWN returned by CallMethod. Stop on logoff or released
+        // HC ownership too, and release this app-check round's count once.
+        ptr->_ninflight_app_health_check.fetch_sub(1, butil::memory_order_relaxed);
         return;
     }
     RPC_VLOG << "Fail to check path=" << hc_option.health_check_path
-        << ", " << cntl.ErrorText();
+             << ", " << cntl.ErrorText();
 
-    int64_t sleep_time_ms =
-        last_check_time_ms + interval_s * 1000 - butil::cpuwide_time_ms();
+    int64_t sleep_time_ms = last_check_time_ms + interval_s * 1000 - butil::cpuwide_time_ms();
     if (sleep_time_ms > 0) {
         // TODO(zhujiashun): we need to handle the case when timer fails
         // and bthread_usleep returns immediately. In most situations,
@@ -161,24 +161,11 @@ bool HealthCheckTask::OnTriggeringTask(timespec* next_abstime) {
                  << " was abandoned before health checking";
         return false;
     }
-    // Note: Making a Socket re-addressable is hard. An alternative is
-    // creating another Socket with selected internal fields to replace
-    // failed Socket. Although it avoids concurrent issues with in-place
-    // revive, it changes SocketId: many code need to watch SocketId 
-    // and update on change, which is impractical. Another issue with
-    // this method is that it has to move "selected internal fields" 
-    // which may be accessed in parallel, not trivial to be moved.
-    // Finally we choose a simple-enough solution: wait until the
-    // reference count hits `expected_nref', which basically means no
-    // one is addressing the Socket(except here). Because the Socket 
-    // is not addressable, the reference count will not increase 
-    // again. This solution is not perfect because the `expected_nref'
-    // is implementation specific. In our case, one reference comes
-    // from someone who holds a reference related to health checking,
-    // e.g. SocketMapInsert(socket_map.cpp) or ChannelBalancer::AddChannel
-    // (selective_channel.cpp), one reference is here. Although WaitAndReset()
-    // could hang when someone is addressing the failed Socket forever
-    // (also indicating bug), this is not an issue in current code.
+    // Real IO sockets drain references before resetting connection state.
+    // Pure main agents remain addressable through panic and skip that reset:
+    // their immutable configuration is safe to read while failed. They drain
+    // only registered completion operations at successful recovery, before
+    // resetting the shared breaker and publishing a new feedback epoch.
     if (_first_time) {  // Only check at first time.
         _first_time = false;
         if (ptr->WaitAndReset(2/*note*/) != 0) {
@@ -203,9 +190,13 @@ bool HealthCheckTask::OnTriggeringTask(timespec* next_abstime) {
             ptr->_ninflight_app_health_check.fetch_add(
                     1, butil::memory_order_relaxed);
         }
-        // See comments above.
-        ptr->Revive(2/*note*/);
-        ptr->_hc_count = 0;
+        if (!ptr->Revive(2/*note*/)) {
+            if (!ptr->health_check_path().empty()) {
+                ptr->_ninflight_app_health_check.fetch_sub(
+                    1, butil::memory_order_relaxed);
+            }
+            return false;
+        }
         if (!ptr->health_check_path().empty()) {
             HealthCheckManager::StartCheck(_id, ptr->_health_check_interval_s);
         }
@@ -218,7 +209,7 @@ bool HealthCheckTask::OnTriggeringTask(timespec* next_abstime) {
                  << ", error code=" << errno
                  << ": " << berror();
     }
-    ++ ptr->_hc_count;
+    ptr->_hc_count.fetch_add(1, butil::memory_order_relaxed);
     *next_abstime = butil::seconds_from_now(ptr->_health_check_interval_s);
     return true;
 }

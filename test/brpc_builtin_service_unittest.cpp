@@ -22,12 +22,15 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <fstream>
+#include <sstream>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 #include <google/protobuf/descriptor.h>
 #include "gperftools_helper.h"
 #include "butil/time.h"
 #include "butil/macros.h"
+#include "butil/memory/scope_guard.h"
+#include "butil/strings/string_util.h"
 #include "brpc/socket.h"
 #include "brpc/server.h"
 #include "brpc/channel.h"
@@ -691,6 +694,137 @@ TEST_F(BuiltinServiceTest, vlog) {
 TEST_F(BuiltinServiceTest, connections) {
     TestConnections(false);
     TestConnections(true);
+}
+
+TEST_F(BuiltinServiceTest, connections_show_single_socket_details) {
+    for (bool use_ssl : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "use_ssl=" << use_ssl);
+        EchoServiceImpl echo_service;
+        ASSERT_EQ(0, _server.AddService(
+            &echo_service, brpc::SERVER_DOESNT_OWN_SERVICE));
+        auto stop_server = butil::MakeScopeGuard([&] { StopAndJoin(); });
+        brpc::ServerOptions server_options;
+        brpc::ChannelOptions channel_options;
+        channel_options.connection_type = brpc::CONNECTION_TYPE_SINGLE;
+        channel_options.timeout_ms = 3000;
+        if (use_ssl) {
+            auto* ssl_options = server_options.mutable_ssl_options();
+            ssl_options->default_cert.certificate = "cert1.crt";
+            ssl_options->default_cert.private_key = "cert1.key";
+            channel_options.mutable_ssl_options();
+        }
+        ASSERT_EQ(0, _server.Start("127.0.0.1:0", &server_options));
+        brpc::Channel channel;
+        ASSERT_EQ(0, channel.Init(_server.listen_address(), &channel_options));
+        brpc::SocketUniquePtr main;
+        ASSERT_EQ(0, brpc::Socket::Address(channel._server_id, &main));
+        std::vector<brpc::SocketId> ids{main->id()};
+        brpc::ConnectionsService service;
+        brpc::SocketUniquePtr io;
+        {
+            std::ostringstream os;
+            service.PrintConnections(os, ids, false, &_server, true);
+            EXPECT_EQ(-1, main->PeekSingleSocket(&io));
+            std::ostringstream debug;
+            brpc::Socket::DebugSocket(debug, main->id());
+            EXPECT_NE(std::string::npos,
+                      debug.str().find("single_socket_id=(none)"));
+        }
+
+        test::EchoRequest req;
+        test::EchoResponse res;
+        req.set_message("connection visibility");
+        brpc::Controller cntl;
+        test::EchoService_Stub(&channel).Echo(&cntl, &req, &res, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(0, main->PeekSingleSocket(&io));
+        ASSERT_GE(io->fd(), 0);
+        ASSERT_GT(io->local_side().port, 0);
+        ASSERT_EQ(use_ssl, io->is_ssl());
+        ASSERT_EQ(-1, main->fd());
+        main->AddRecentError();
+
+        std::ostringstream os;
+        service.PrintConnections(os, ids, false, &_server, true);
+        std::istringstream rows(os.str());
+        std::string row;
+        ASSERT_TRUE(static_cast<bool>(std::getline(rows, row)));  // Header.
+        ASSERT_TRUE(static_cast<bool>(std::getline(rows, row)));
+        std::istringstream fields(row);
+        std::vector<std::string> columns;
+        std::string column;
+        while (std::getline(fields, column, '|')) {
+            butil::TrimWhitespaceASCII(column, butil::TRIM_ALL, &column);
+            columns.push_back(column);
+        }
+        ASSERT_EQ(18u, columns.size()) << row;
+        EXPECT_EQ(std::to_string(io->local_side().port), columns[2]);
+        EXPECT_EQ("1", columns[3]);
+        EXPECT_EQ(use_ssl ? "Yes" : "No", columns[5]);
+        EXPECT_EQ("baidu_std", columns[6]);
+        EXPECT_EQ(std::to_string(io->fd()), columns[7]);
+#if defined(OS_LINUX) || defined(OS_MACOSX)
+        EXPECT_NE(std::string::npos, columns[16].find('/')) << row;
+#endif
+        EXPECT_EQ(std::to_string(main->id()), columns[17]);
+
+        std::ostringstream html;
+        service.PrintConnections(html, ids, true, &_server, true);
+        EXPECT_NE(std::string::npos, html.str().find(
+            "<td>" + std::to_string(io->local_side().port)));
+        EXPECT_NE(std::string::npos, html.str().find(
+            use_ssl ? "<td>Yes</td>" : "<td>No </td>"));
+        EXPECT_NE(std::string::npos, html.str().find(
+            butil::string_printf("<td>%-5d</td>", io->fd())));
+        std::ostringstream debug;
+        brpc::Socket::DebugSocket(debug, main->id());
+        EXPECT_NE(std::string::npos, debug.str().find(
+            "single_socket_id=" + std::to_string(io->id()) + "\n"));
+
+        // H2 can populate the other cache on the same routing agent. An
+        // unconnected agent must not hide the connected single socket.
+        brpc::SocketUniquePtr agent;
+        ASSERT_EQ(0, main->GetAgentSocket(&agent, nullptr));
+        ASSERT_NE(agent->id(), io->id());
+        for (bool use_html : {false, true}) {
+            std::ostringstream both;
+            service.PrintConnections(both, ids, use_html, &_server, true);
+            const std::string rendered = both.str();
+            if (use_html) {
+                const std::string row_start = "<tr><td>";
+                size_t first = rendered.find(row_start);
+                ASSERT_NE(std::string::npos, first);
+                size_t second = rendered.find(row_start, first + row_start.size());
+                ASSERT_NE(std::string::npos, second);
+                EXPECT_EQ(std::string::npos,
+                          rendered.find(row_start, second + row_start.size()));
+                EXPECT_NE(std::string::npos, rendered.find(
+                    butil::string_printf("<td>%-5d</td>", io->fd())));
+            } else {
+                std::istringstream lines(rendered);
+                std::string header, agent_row, single_row, extra;
+                ASSERT_TRUE(static_cast<bool>(std::getline(lines, header)));
+                ASSERT_TRUE(static_cast<bool>(std::getline(lines, agent_row)));
+                ASSERT_TRUE(static_cast<bool>(std::getline(lines, single_row)));
+                EXPECT_FALSE(static_cast<bool>(std::getline(lines, extra)));
+                EXPECT_NE(std::string::npos, single_row.find(
+                    std::to_string(io->local_side().port)));
+                EXPECT_NE(std::string::npos, single_row.find("baidu_std"));
+            }
+        }
+
+        // Prevent recovery while checking that a healthy I/O socket cannot
+        // hide the failure of its main socket in either display format.
+        main->ReleaseAdditionalReference();
+        ASSERT_EQ(0, main->SetFailed());
+        ASSERT_TRUE(main->HCEnabled());
+        ASSERT_FALSE(io->Failed());
+        for (bool use_html : {false, true}) {
+            std::ostringstream broken;
+            service.PrintConnections(broken, ids, use_html, &_server, true);
+            EXPECT_NE(std::string::npos, broken.str().find("Broken"));
+        }
+    }
 }
 
 TEST_F(BuiltinServiceTest, flags) {

@@ -93,7 +93,7 @@ size_t RandomizedLoadBalancer::RemoveServersInBatch(
     return n;
 }
 
-int RandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+int RandomizedLoadBalancer::SelectServerWithClusterRecoverPolicy(const SelectIn& in, SelectOut* out) {
     butil::DoublyBufferedData<Servers>::ScopedPtr s;
     if (_db_servers.Read(&s) != 0) {
         return ENOMEM;
@@ -130,6 +130,83 @@ int RandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
     // After we traversed the whole server list, there is still no
     // available server
     return EHOSTDOWN;
+}
+
+int RandomizedLoadBalancer::SelectServerWithPanicPolicy(const SelectIn& in,
+                                                        SelectOut* out) {
+    butil::DoublyBufferedData<Servers>::ScopedPtr s;
+    if (_db_servers.Read(&s) != 0) {
+        return ENOMEM;
+    }
+    size_t n = s->server_list.size();
+    if (n == 0) {
+        return ENODATA;
+    }
+
+    SocketUniquePtr ptr;
+    SocketUniquePtr panic_ptr;
+    SocketUniquePtr excluded_panic_ptr;
+    SocketUniquePtr excluded_ptr;
+    size_t stride = 1;
+    size_t offset = butil::fast_rand_less_than(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (i != 0) {
+            // The usual first-choice success does not need a traversal stride.
+            if (i == 1) {
+                stride = bthread::prime_offset();
+                if (n % stride == 0) {
+                    stride = 1;
+                }
+            }
+            offset = (offset + stride) % n;
+        }
+        SocketId id = s->server_list[offset].id;
+        int rc = Socket::AddressFailedAsWell(id, &ptr);
+        if (rc == -1 || ptr->IsLogOff()) {
+            continue;
+        }
+
+        if (!ptr->Failed() && ptr->IsAvailable()) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                // An available server is found.
+                *out->ptr = std::move(ptr);
+                return 0;
+            }
+            if (excluded_ptr == nullptr) {
+                ptr->ReAddress(&excluded_ptr);
+            }
+        } else if (excluded_ptr == nullptr && panic_ptr == nullptr) {
+            if (!ExcludedServers::IsExcluded(in.excluded, id)) {
+                ptr->ReAddress(&panic_ptr);
+            } else if (excluded_panic_ptr == nullptr) {
+                ptr->ReAddress(&excluded_panic_ptr);
+            }
+        }
+    }
+
+    // Retry a healthy excluded peer before disregarding health in panic.
+    if (excluded_ptr != nullptr) {
+        *out->ptr = std::move(excluded_ptr);
+        return 0;
+    }
+    if (panic_ptr != nullptr) {
+        *out->ptr = std::move(panic_ptr);
+        return 0;
+    }
+    if (excluded_panic_ptr != nullptr) {
+        *out->ptr = std::move(excluded_panic_ptr);
+        return 0;
+    }
+    // All servers are log off.
+    return EHOSTDOWN;
+}
+
+int RandomizedLoadBalancer::SelectServer(const SelectIn& in, SelectOut* out) {
+    if (_cluster_recover_policy == nullptr) {
+        return SelectServerWithPanicPolicy(in, out);
+    } else {
+        return SelectServerWithClusterRecoverPolicy(in, out);
+    }
 }
 
 RandomizedLoadBalancer* RandomizedLoadBalancer::New(

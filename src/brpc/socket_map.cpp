@@ -17,6 +17,7 @@
 
 
 #include <gflags/gflags.h>
+#include <algorithm>
 #include <map>
 #include "bthread/bthread.h"
 #include "butil/time.h"
@@ -88,19 +89,23 @@ static void CreateClientSideSocketMap() {
 }
 
 SocketMap* get_client_side_socket_map() {
-    // The consume fence makes sure that we see a nullptr or a fully initialized
-    // SocketMap.
-    return g_socket_map.load(butil::memory_order_consume);
+    // Pair with the release store in CreateClientSideSocketMap() so a non-null
+    // result points to a fully initialized SocketMap.
+    return g_socket_map.load(butil::memory_order_acquire);
 }
 SocketMap* get_or_new_client_side_socket_map() {
     get_or_new_client_side_messenger();
     pthread_once(&g_socket_map_init, CreateClientSideSocketMap);
-    return g_socket_map.load(butil::memory_order_consume);
+    return g_socket_map.load(butil::memory_order_acquire);
 }
 
 int SocketMapInsert(const SocketMapKey& key, SocketId* id,
-                    SocketOptions& opt) {
-    return get_or_new_client_side_socket_map()->Insert(key, id, opt);
+                    const SocketOptions& options) {
+    return get_or_new_client_side_socket_map()->Insert(key, id, options);
+}
+
+int SocketMapInsert(const SocketMapKey& key, SocketId* id, SocketOptions& options) {
+    return SocketMapInsert(key, id, static_cast<const SocketOptions&>(options));
 }
 
 int SocketMapFind(const SocketMapKey& key, SocketId* id) {
@@ -234,8 +239,12 @@ void SocketMap::ShowSocketMapInBvarIfNeed() {
     }
 }
 
+int SocketMap::Insert(const SocketMapKey& key, SocketId* id, SocketOptions& options) {
+    return Insert(key, id, static_cast<const SocketOptions&>(options));
+}
+
 int SocketMap::Insert(const SocketMapKey& key, SocketId* id,
-                      SocketOptions& opt) {
+                      const SocketOptions& options) {
     ShowSocketMapInBvarIfNeed();
 
     std::unique_lock<butil::Mutex> mu(_mutex);
@@ -255,6 +264,7 @@ int SocketMap::Insert(const SocketMapKey& key, SocketId* id,
         sc = nullptr;
     }
     SocketId tmp_id;
+    SocketOptions opt = options;
     opt.remote_side = key.peer.addr;
     if (_options.socket_creator->CreateSocket(opt, &tmp_id) != 0) {
         PLOG(FATAL) << "Fail to create socket to " << key.peer;
@@ -291,6 +301,11 @@ void SocketMap::RemoveInternal(const SocketMapKey& key,
                                bool remove_orphan) {
     ShowSocketMapInBvarIfNeed();
 
+    // Releasing a reference or even addressing a concurrently failed cached
+    // connection may recycle it and call user code. Keep both outside the lock.
+    SocketUniquePtr main_socket;
+    SocketUniquePtr single_socket;
+    SocketUniquePtr agent_socket;
     std::unique_lock<butil::Mutex> mu(_mutex);
     SingleConnection* sc = _map.seek(key);
     if (!sc) {
@@ -316,10 +331,34 @@ void SocketMap::RemoveInternal(const SocketMapKey& key,
                 return;
             }
             const int64_t defer_us = (int64_t)defer_close_second * 1000000L;
-            if (sc->no_ref_us <= sc->socket->last_active_time_us() + defer_us) {
-                // When defer_close_respect_idle is enabled, a connection that has
-                // already been idle for longer than defer_close_second is closed
-                // immediately.
+            sc->socket->ReAddress(&main_socket);
+            // The watcher may see this orphan while we inspect its caches.
+            sc->no_ref_us = now_us;
+            mu.unlock();
+
+            main_socket->PeekSingleSocket(&single_socket);
+            main_socket->PeekAgentSocket(&agent_socket);
+
+            mu.lock();
+            sc = _map.seek(key);
+            if (sc == nullptr || sc->socket != main_socket.get() ||
+                sc->ref_count != 0 || sc->no_ref_us != now_us) {
+                return;
+            }
+            int64_t last_active_us = main_socket->last_active_time_us();
+            // Routing agents do not perform IO. Include their existing cached
+            // connections, without creating a connection during removal.
+            if (single_socket != nullptr) {
+                last_active_us = std::max(last_active_us,
+                                         single_socket->last_active_time_us());
+            }
+            if (agent_socket != nullptr) {
+                last_active_us = std::max(last_active_us,
+                                         agent_socket->last_active_time_us());
+            }
+            // Use the current removal time, not the previous removal time of
+            // an entry that may have been reused by another Channel.
+            if (now_us - last_active_us <= defer_us) {
                 sc->no_ref_us = now_us;
                 return;
             }
@@ -407,7 +446,8 @@ void SocketMap::WatchConnections() {
             List(&main_sockets);
             for (auto main_socket : main_sockets) {
                 SocketUniquePtr s;
-                if (Socket::Address(main_socket, &s) == 0) {
+                if (Socket::AddressFailedAsWell(main_socket, &s) >= 0 &&
+                    !s->IsLogOff()) {
                     s->ListPooledSockets(&pooled_sockets);
                     for (size_t i = FLAGS_reserve_one_idle_socket ? 1 : 0;
                          i < pooled_sockets.size(); ++i) {

@@ -51,6 +51,12 @@ public:
     virtual void QueueMessage(InputMessageClosure& input_msg, int* num_bthread_created, bool last_msg) = 0;
     virtual void Debug(std::ostream &os) = 0;
 
+    // Only the caller-supplied connector is shareable with derived sockets.
+    // Connect() may instead create handshake state private to this connection.
+    const std::shared_ptr<AppConnect>& configured_app_connect() const {
+        return _default_connect;
+    }
+
     bool HasOnEdgeTrigger() {
         return _on_edge_trigger != nullptr;
     }

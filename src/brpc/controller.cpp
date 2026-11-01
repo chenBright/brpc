@@ -531,7 +531,10 @@ Controller::Call::Call(Controller::Call* rhs)
     : nretry(rhs->nretry)
     , need_feedback(rhs->need_feedback)
     , enable_circuit_breaker(rhs->enable_circuit_breaker)
+    , created_by_stream_creator(
+          rhs->created_by_stream_creator)
     , peer_id(rhs->peer_id)
+    , feedback_token(rhs->feedback_token)
     , begin_time_us(rhs->begin_time_us)
     , sending_sock(rhs->sending_sock.release())
     // A backup/retry call never inherits the source call's bind-sock affinity.
@@ -541,7 +544,9 @@ Controller::Call::Call(Controller::Call* rhs)
     // setting all the fields to next call and _current_call.OnComplete
     // will behave incorrectly.
     rhs->need_feedback = false;
+    rhs->created_by_stream_creator = false;
     rhs->peer_id = INVALID_SOCKET_ID;
+    rhs->feedback_token = SocketFeedbackToken();
     rhs->stream_user_data = nullptr;
 }
 
@@ -553,7 +558,9 @@ void Controller::Call::Reset() {
     nretry = 0;
     need_feedback = false;
     enable_circuit_breaker = false;
+    created_by_stream_creator = false;
     peer_id = INVALID_SOCKET_ID;
+    feedback_token = SocketFeedbackToken();
     begin_time_us = 0;
     sending_sock.reset(nullptr);
     bind_sock_action = BIND_SOCK_NONE;
@@ -1012,14 +1019,15 @@ void* Controller::RunEndRPC(void* arg) {
     return nullptr;
 }
 
-inline bool does_error_affect_main_socket(int error_code) {
-    // Errors tested in this function are reported by pooled connections
-    // and very likely to indicate that the server-side is down and the socket
-    // should be health-checked.
+inline bool does_error_affect_main_socket(int error_code, bool responded) {
+    // A business response is not evidence of a connection failure, even when
+    // its error code happens to match an errno below.
+    if (responded) {
+        return false;
+    }
     return error_code == ECONNREFUSED ||
         error_code == ENETUNREACH ||
-        error_code == EHOSTUNREACH ||
-        error_code == EINVAL/*returned by connect "0.0.0.1"*/;
+        error_code == EHOSTUNREACH;
 }
 
 //Note: A RPC call is probably consisted by several individual Calls such as
@@ -1028,6 +1036,7 @@ inline bool does_error_affect_main_socket(int error_code) {
 //      entire RPC (specified by c->FailedInline()).
 void Controller::Call::OnComplete(
         Controller* c, int error_code/*note*/, bool responded, bool end_of_rpc) {
+    bool isolate_main_socket = does_error_affect_main_socket(error_code, responded);
     if (stream_user_data) {
         stream_user_data->DestroyStreamUserData(sending_sock, c, error_code, end_of_rpc);
         stream_user_data = nullptr;
@@ -1040,7 +1049,7 @@ void Controller::Call::OnComplete(
 
         if (enable_circuit_breaker) {
             sending_sock->FeedbackCircuitBreaker(error_code,
-                butil::gettimeofday_us() - begin_time_us);
+                butil::gettimeofday_us() - begin_time_us, feedback_token);
         }
     }
 
@@ -1048,12 +1057,9 @@ void Controller::Call::OnComplete(
     case CONNECTION_TYPE_UNKNOWN:
         break;
     case CONNECTION_TYPE_SINGLE:
-        // Set main socket to be failed for connection refusal of streams.
-        // "single" streams are often maintained in a separate SocketMap and
-        // different from the main socket as well.
-        if (c->_stream_creator != nullptr &&
-            does_error_affect_main_socket(error_code) &&
-            (sending_sock == nullptr || sending_sock->id() != peer_id)) {
+        // A derived single connection or a stream may use a socket different
+        // from the main agent. Propagate connection failures to the agent.
+        if (isolate_main_socket && (sending_sock == nullptr || sending_sock->id() != peer_id)) {
             Socket::SetFailed(peer_id);
         }
         break;
@@ -1092,30 +1098,25 @@ void Controller::Call::OnComplete(
             } else if (bind_sock_action == BIND_SOCK_USE) {
                 // Socket is owned by the binder; do not fail it.
             } else if (!sending_sock->is_read_progressive()) {
-                if (c->_stream_creator == nullptr) {
+                if (!created_by_stream_creator) {
                     sending_sock->SetFailed();
                 }
             } else {
                 sending_sock->OnProgressiveReadCompleted();
             }
         }
-        if (does_error_affect_main_socket(error_code)) {
-            // main socket should die as well.
-            // NOTE: main socket may be wrongly set failed (provided that
-            // short/pooled socket does not hold a ref of the main socket).
-            // E.g. an in-parallel RPC sets the peer_id to be failed
-            //   -> this RPC meets ECONNREFUSED
-            //   -> main socket gets revived from HC
-            //   -> this RPC sets main socket to be failed again.
+        if (isolate_main_socket) {
+            // Connection errors isolate the current endpoint even when this
+            // attempt began before its last recovery or came through panic.
             Socket::SetFailed(peer_id);
         }
         break;
     }
 
     if (ELOGOFF == error_code) {
+        // A shutdown signal also applies across recovery epochs.
         SocketUniquePtr sock;
-        if (Socket::Address(peer_id, &sock) == 0) {
-            // Block this `Socket' while not closing the fd
+        if (Socket::AddressFailedAsWell(peer_id, &sock) >= 0) {
             sock->SetLogOff();
         }
     }
@@ -1345,6 +1346,8 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
 
     // Pick a target server for sending RPC
     _current_call.need_feedback = false;
+    _current_call.created_by_stream_creator = false;
+    _current_call.feedback_token = SocketFeedbackToken();
     _current_call.enable_circuit_breaker = has_enabled_circuit_breaker();
     SocketUniquePtr tmp_sock;
     if ((_connection_type & CONNECTION_TYPE_POOLED_AND_SHORT) &&
@@ -1361,8 +1364,14 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
     } else if (SingleServer()) {
         // Don't use _current_call.peer_id which is set to -1 after construction
         // of the backup call.
-        const int rc = Socket::Address(_single_server_id, &tmp_sock);
-        if (rc != 0 || (!is_health_check_call() && !tmp_sock->IsAvailable())) {
+        // With no alternative peer, business calls use the main agent even
+        // while it is isolated or awaiting an application health check, just
+        // like a load balancer's panic fallback. Keep health probes and legacy
+        // I/O sockets subject to the normal failed-socket check.
+        int rc = Socket::AddressFailedAsWell(_single_server_id, &tmp_sock);
+        bool allow_panic = rc >= 0 && tmp_sock->is_main_socket_mode() && !is_health_check_call();
+        if (rc < 0 || tmp_sock->IsLogOff() ||
+            (!allow_panic && (rc > 0 || (!is_health_check_call() && !tmp_sock->IsAvailable())))) {
             SetFailed(EHOSTDOWN, "Not connected to %s yet, server_id=%" PRIu64,
                       endpoint2str(_remote_side).c_str(), _single_server_id);
             tmp_sock.reset();  // Release ref ASAP
@@ -1391,14 +1400,12 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         // here.
         _remote_side = tmp_sock->remote_side();
     }
-    if (_stream_creator) {
-        _current_call.stream_user_data =
-            _stream_creator->OnCreatingStream(&tmp_sock, this);
-        if (FailedInline()) {
-            return HandleSendFailed();
-        }
-        // remote_side can't be changed.
-        CHECK_EQ(_remote_side, tmp_sock->remote_side());
+
+    // Only breaker sampling needs the per-attempt epoch. Capture it before a
+    // stream creator replaces the agent or the reserved-socket path releases
+    // it; cached single/pooled sockets can outlive many recovery epochs.
+    if (_current_call.enable_circuit_breaker) {
+        _current_call.feedback_token = tmp_sock->GetFeedbackToken();
     }
 
     if (_span) {
@@ -1410,34 +1417,39 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         }
     }
     // Handle connection type
-    if (_connection_type == CONNECTION_TYPE_SINGLE ||
-        _stream_creator != nullptr) { // let user decides the sending_sock
-        // in the callback(according to connection_type) directly
+    bool replaced_socket = false;
+    if (_stream_creator != nullptr) {
+        SocketId default_socket_id = tmp_sock->id();
+        _current_call.stream_user_data = _stream_creator->OnCreatingStream(&tmp_sock, this);
+        if (FailedInline()) {
+            return HandleSendFailed();
+        }
+        // remote_side can't be changed.
+        CHECK_EQ(_remote_side, tmp_sock->remote_side());
+        replaced_socket = tmp_sock->id() != default_socket_id;
+    }
+    if (_stream_creator != nullptr && !tmp_sock->is_main_socket_mode()) {
+        _current_call.created_by_stream_creator = replaced_socket;
         _current_call.sending_sock.reset(tmp_sock.release());
-        // TODO(gejun): Setting preferred index of single-connected socket
-        // has two issues:
+        // TODO(gejun): Setting preferred index of single-connected socket has two issues:
         //   1. race conditions. If a set perferred_index is overwritten by
         //      another thread, the response back has to check protocols one
         //      by one. This is a performance issue, correctness is unaffected.
         //   2. thrashing between different protocols. Also a performance issue.
         _current_call.sending_sock->set_preferred_index(_preferred_index);
     } else {
+        // Both the default and a creator-supplied routing socket need an I/O
+        // connection. The framework owns any connection it derives here.
         int rc = 0;
         if (bind_sock_action() == BIND_SOCK_USE) {
             // Already holding the reserved socket; use it directly.
             _current_call.sending_sock.reset(tmp_sock.release());
-        } else if (_connection_type == CONNECTION_TYPE_POOLED) {
-            rc = tmp_sock->GetPooledSocket(&_current_call.sending_sock);
-        } else if (_connection_type == CONNECTION_TYPE_SHORT) {
-            rc = tmp_sock->GetShortSocket(&_current_call.sending_sock);
         } else {
-            tmp_sock.reset();
-            SetFailed(EINVAL, "Invalid connection_type=%d", (int)_connection_type);
-            return HandleSendFailed();
+            rc = tmp_sock->GetSocket(_connection_type, &_current_call.sending_sock);
         }
         if (rc) {
             tmp_sock.reset();
-            SetFailed(rc, "Fail to get %s connection",
+            SetFailed(rc > 0 ? rc : EINTERNAL, "Fail to get %s connection",
                       ConnectionTypeToString(_connection_type));
             return HandleSendFailed();
         }
@@ -1445,11 +1457,17 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         // the response comes back, InputMessenger calls the right handler
         // w/o trying other protocols. This is a must for (many) protocols that
         // can't be distinguished from other protocols w/o ambiguity.
+        //
+        // TODO(gejun): Setting preferred index of single-connected socket has two issues:
+        //   1. race conditions. If a set perferred_index is overwritten by
+        //      another thread, the response back has to check protocols one
+        //      by one. This is a performance issue, correctness is unaffected.
+        //   2. thrashing between different protocols. Also a performance issue.
         _current_call.sending_sock->set_preferred_index(_preferred_index);
         // Set preferred_index of main_socket as well to make it easier to
         // debug and observe from /connections.
         // tmp_sock is nullptr on the BIND_SOCK_USE path.
-        if (tmp_sock && tmp_sock->preferred_index() < 0) {
+        if (tmp_sock != nullptr && tmp_sock->preferred_index() < 0) {
             tmp_sock->set_preferred_index(_preferred_index);
         }
         tmp_sock.reset();
