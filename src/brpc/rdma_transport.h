@@ -24,6 +24,10 @@
 #include "brpc/transport.h"
 
 namespace brpc {
+namespace rdma {
+struct ReadInputBatch;
+}
+
 class RdmaTransport : public Transport {
 friend class TransportFactory;
 friend class rdma::RdmaEndpoint;
@@ -33,6 +37,7 @@ friend class rdma::RdmaHandshakeServerV3;
 public:
     void Init(Socket* socket, const SocketOptions& options) override;
     void Release() override;
+    int SetupWrite(size_t attachment_size, butil::IOBuf* data) override;
     int Reset(int32_t expected_nref) override;
     std::shared_ptr<AppConnect> Connect() override;
     int CutFromIOBuf(butil::IOBuf* buf) override;
@@ -47,6 +52,15 @@ public:
     }
     static int ContextInitOrDie(bool serverOrNot, const void* _options);
 private:
+    // Deliver ordinary SEND bytes and complete READ messages from one CQ batch.
+    int ProcessRdmaMessages(InputMessengerProcessor& processor, uint64_t received_us,
+                            uint64_t base_realtime, rdma::ReadInputBatch* input,
+                            InputMessageClosure* last_msg);
+    int ProcessRdmaParts(InputMessengerProcessor& processor, rdma::ReadInputBatch* input,
+                         InputMessengerProcessor::MessageBatch* batch);
+    InputMessenger::ReadHandler _prpc_read_handler;
+    InputMessenger::ReadHandler _frpc_read_handler;
+
     static bool OptionsAvailableForRdma(const ChannelOptions* opt);
     static bool OptionsAvailableOverRdma(const ServerOptions* opt);
 

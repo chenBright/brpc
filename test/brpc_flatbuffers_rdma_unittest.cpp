@@ -24,8 +24,11 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
+#include "brpc/builtin_service.pb.h"
 #include "brpc/channel.h"
 #include "brpc/closure_guard.h"
 #include "brpc/controller.h"
@@ -36,10 +39,16 @@
 #include "brpc/global.h"
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rdma_read_session.h"
 #include "brpc/rdma_transport.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
+#include "bthread/countdown_event.h"
+#include "butil/memory/scope_guard.h"
+#include "butil/single_iobuf.h"
+#include "butil/time.h"
 #include "flatbuffers_message_generated.h"
+#include "rdma_read_test_helper.h"
 
 #if !BRPC_WITH_GLOG
 namespace logging {
@@ -49,6 +58,7 @@ DECLARE_bool(crash_on_fatal_log);
 
 namespace brpc {
 namespace rdma {
+DECLARE_uint32(rdma_read_min_avg_segment);
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 }  // namespace rdma
 }  // namespace brpc
@@ -116,8 +126,7 @@ std::string Bytes(const Message& message) {
                        message.size());
 }
 
-Message MakePayload(size_t text_size = 16, int64_t value = 123,
-                    size_t vector_size = 4) {
+Message MakePayload(size_t text_size, int64_t value, size_t vector_size) {
     MessageBuilder builder(8);
     auto text = builder.CreateString(std::string(text_size, 'x'));
     std::vector<int32_t> numbers(vector_size);
@@ -200,8 +209,30 @@ public:
         builder.Finish(brpc_fbtest::CreatePayload(
             builder, in->value() + method->index(), text, values));
         *response = builder.ReleaseMessage();
-        cntl->response_attachment().append(cntl->request_attachment());
+        if (defer_reply) {
+            read_bytes_at_request.store(brpc::rdma_test::RequestedReadBytes().load());
+            // Keep the modified reply in one source segment so the extra byte
+            // can independently take the response across the READ threshold.
+            size_t size = cntl->request_attachment().size();
+            butil::SingleIOBuf storage;
+            auto bytes = static_cast<char*>(storage.allocate(size + 1));
+            if (bytes == nullptr) {
+                cntl->SetFailed(ENOMEM, "Cannot allocate test response attachment");
+                return;
+            }
+            cntl->request_attachment().copy_to(bytes, size);
+            bytes[size] = '!';
+            storage.append_to(&cntl->response_attachment());
+            reply_ready.signal();
+            resume_reply.wait();
+        } else {
+            cntl->response_attachment().append(cntl->request_attachment());
+        }
     }
+    bool defer_reply{false};
+    bthread::CountdownEvent reply_ready;
+    bthread::CountdownEvent resume_reply;
+    std::atomic<size_t> read_bytes_at_request{0};
     std::atomic<int> rdma_calls{0};
     std::atomic<int> fail_next_code{0};
 private:
@@ -288,7 +319,7 @@ protected:
         // sync and async calls over the negotiated transport as well.
         for (bool asynchronous : {false, true}) {
             SCOPED_TRACE(asynchronous);
-            const Message request = MakePayload();
+            const Message request = MakePayload(16, 123, 4);
             Message response;
             brpc::Controller cntl;
             Completion done;
@@ -317,7 +348,7 @@ TEST_F(FlatBuffersRdmaTest, PoolExhaustionFallsBackToRegisteredStorage) {
     Message request;
     {
         ScopedAllocationFailures failures(true, false);
-        request = MakePayload(256 * 1024);
+        request = MakePayload(256 * 1024, 123, 4);
     }
     ASSERT_TRUE(request.Verify<Payload>());
     const auto* block = request._iobuf.get_cur_ref().block;
@@ -353,7 +384,7 @@ protected:
 
 TEST_F(FlatBuffersRdmaDeathTest, MessageOutlivesRdmaCleanup) {
     ASSERT_EXIT({
-        g_late_message = MakePayload(3 * 1024 * 1024);
+        g_late_message = MakePayload(3 * 1024 * 1024, 123, 4);
         void* data = g_late_message._iobuf.get_cur_ref().block->data;
         ASSERT_NE(0u, brpc::rdma::GetLKey(data));
         std::exit(0);  // Run RDMA cleanup, then the Message destructor.
@@ -363,7 +394,7 @@ TEST_F(FlatBuffersRdmaDeathTest, MessageOutlivesRdmaCleanup) {
 #if !BRPC_WITH_GLOG
 TEST_F(FlatBuffersRdmaDeathTest, ReleasesRegisteredMessageAfterRdmaDisable) {
     ASSERT_EXIT({
-        Message message = MakePayload(3 * 1024 * 1024);
+        Message message = MakePayload(3 * 1024 * 1024, 123, 4);
         void* data = message._iobuf.get_cur_ref().block->data;
         const uint32_t lkey = brpc::rdma::GetLKey(data);
         ASSERT_NE(0u, lkey);
@@ -388,7 +419,7 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureStillSupportsTcp) {
         Message request;
         {
             ScopedAllocationFailures failures(true, true);
-            request = MakePayload(size);
+            request = MakePayload(size, 123, 4);
         }
         ASSERT_TRUE(request.Verify<Payload>());
         const auto* block = request._iobuf.get_cur_ref().block;
@@ -431,7 +462,7 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureReturnsRdmaMemoryError) {
     ASSERT_NO_FATAL_FAILURE(StartChannel(brpc::SOCKET_MODE_RDMA));
     const MethodDescriptor* method =
         service.GetDescriptor()->FindMethodByIndex(41);
-    const Message warmup = MakePayload();
+    const Message warmup = MakePayload(16, 123, 4);
     Message response;
     brpc::Controller cntl;
     channel.FBCallMethod(method, &cntl, &warmup, &response, nullptr);
@@ -441,7 +472,7 @@ TEST_F(FlatBuffersRdmaTest, RegistrationFailureReturnsRdmaMemoryError) {
     Message request;
     {
         ScopedAllocationFailures failures(true, true);
-        request = MakePayload(256 * 1024);
+        request = MakePayload(256 * 1024, 123, 4);
     }
     ASSERT_TRUE(request.Verify<Payload>());
     const int calls_before = service.rdma_calls.load();
@@ -458,14 +489,18 @@ TEST_F(FlatBuffersRdmaTest, ProtocolAdmissionAndChannelOptions) {
     EXPECT_TRUE(brpc::rdma::SupportedByRdma("baidu_std"));
     EXPECT_FALSE(brpc::rdma::SupportedByRdma("http"));
     ASSERT_NO_FATAL_FAILURE(StartServer(brpc::SOCKET_MODE_TCP));
+    brpc::ChannelOptions options;
+    options.socket_mode = brpc::SOCKET_MODE_RDMA;
+    options.connection_type = "single";
+    brpc::Channel baidu;
+    ASSERT_EQ(0, baidu.Init(server.listen_address(), &options));
+    options.protocol = "fb_rpc";
     for (const char* connection_type : {"single", "pooled", "short"}) {
         SCOPED_TRACE(connection_type);
         brpc::Channel candidate;
-        brpc::ChannelOptions options;
-        options.protocol = "fb_rpc";
         options.connection_type = connection_type;
-        options.socket_mode = brpc::SOCKET_MODE_RDMA;
         ASSERT_EQ(0, candidate.Init(server.listen_address(), &options));
+        EXPECT_EQ(baidu._server_id, candidate._server_id);
     }
 }
 
@@ -488,15 +523,86 @@ TEST_F(FlatBuffersRdmaTest, HardwareRdmaRoundTrips) {
     ASSERT_NO_FATAL_FAILURE(RoundTrips(true));
 }
 
+TEST_F(FlatBuffersRdmaTest, ReadSelectsOnlyTheCompleteAttachmentInEachDirection) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    constexpr uint32_t threshold = 128 * 1024;
+    brpc::rdma::FLAGS_rdma_read_min_size = threshold;
+    brpc::rdma::FLAGS_rdma_read_min_avg_segment = threshold;
+    service.defer_reply = true;
+    server.set_version("PRPC reply");
+    ASSERT_NO_FATAL_FAILURE(StartServer(brpc::SOCKET_MODE_RDMA));
+    ASSERT_NO_FATAL_FAILURE(StartChannel(brpc::SOCKET_MODE_RDMA));
+    brpc::ChannelOptions options;
+    options.socket_mode = brpc::SOCKET_MODE_RDMA;
+    options.connection_type = "single";
+    options.max_retry = 0;
+    brpc::Channel baidu;
+    ASSERT_EQ(0, baidu.Init(server.listen_address(), &options));
+    ASSERT_EQ(channel._server_id, baidu._server_id);
+
+    auto method = service.GetDescriptor()->FindMethodByIndex(41);
+    Message request = MakePayload(2 * threshold, 123, 4);
+    // A large inline body always uses SEND. The extra reply byte can cross
+    // either the minimum READ size or the configured 1 MiB receive limit.
+    for (uint32_t size : {0u, threshold - 1, threshold, 1u << 20}) {
+        SCOPED_TRACE(size);
+        brpc::Controller cntl;
+        std::string attachment(size, 'a');
+        if (size != 0) {
+            butil::SingleIOBuf storage;
+            void* data = storage.allocate(size);
+            ASSERT_NE(nullptr, data);
+            memcpy(data, attachment.data(), size);
+            storage.append_to(&cntl.request_attachment());
+        }
+        service.reply_ready.reset();
+        service.resume_reply.reset();
+        Message response;
+        Completion done;
+        size_t before = brpc::rdma_test::RequestedReadBytes().load();
+        channel.FBCallMethod(method, &cntl, &request, &response, &done);
+        {
+            BUTIL_SCOPE_EXIT {
+                service.resume_reply.signal();
+                brpc::Join(cntl.call_id());
+            };
+            ASSERT_EQ(0, service.reply_ready.timed_wait(butil::seconds_from_now(5)));
+            // Change the shared socket's preferred protocol before the FRPC reply.
+            brpc::Controller pb;
+            brpc::VersionRequest req;
+            brpc::VersionResponse res;
+            brpc::version_Stub(&baidu).default_method(&pb, &req, &res, nullptr);
+            ASSERT_FALSE(pb.Failed()) << pb.ErrorText();
+            EXPECT_TRUE(pb.response_attachment().equals("PRPC reply"));
+        }
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ(1, done.calls());
+        ExpectReply(response, request, method);
+        EXPECT_TRUE(cntl.response_attachment().equals(attachment + '!'));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(channel._server_id, &socket));
+        ASSERT_TRUE(IsRdmaOn(socket.get()));
+        auto transport = static_cast<brpc::RdmaTransport*>(socket->_transport.get());
+        auto rq = dynamic_cast<brpc::rdma::RqConnection*>(transport->GetRdmaEp()->_connection.get());
+        auto session = rq ? rq->_read_session.get() : nullptr;
+        ASSERT_EQ(rq && brpc::rdma::RqConnection::CanNegotiateRead(), session != nullptr);
+        size_t at_service = service.read_bytes_at_request.load();
+        bool request_read = session && size >= threshold && size <= session->_remote_read_max_size;
+        bool response_read = session && size + 1 >= threshold && size + 1 <= session->_local_read_max_size;
+        EXPECT_EQ(request_read ? size : 0u, at_service - before);
+        EXPECT_EQ(response_read ? size + 1 : 0u, brpc::rdma_test::RequestedReadBytes().load() - at_service);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
-    testing::InitGoogleTest(&argc, argv);
-    GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+    brpc::rdma_test::InitRdmaTest(argc, argv);
     // RDMA must initialize before any test allocates IOBuf storage.
     brpc::GlobalInitializeOrDie();
     brpc::rdma::GlobalRdmaInitializeOrDie();
     InstallAllocationHooks();
+    brpc::rdma_test::ObserveReadWorkRequests(brpc::rdma::GetRdmaContext());
     return RUN_ALL_TESTS();
 }
 #endif  // BRPC_WITH_RDMA

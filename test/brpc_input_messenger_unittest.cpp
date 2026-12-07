@@ -28,8 +28,10 @@
 #include "butil/macros.h"
 #include "butil/fd_utility.h"
 #include "butil/fd_guard.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/unix_socket.h"
 #include "brpc/acceptor.h"
+#include "brpc/global.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
@@ -73,6 +75,53 @@ TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
     ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
     ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
 }
+
+#if BRPC_WITH_FLATBUFFERS
+TEST_F(MessengerTest, shared_client_selects_fragmented_responses_by_magic) {
+    brpc::GlobalInitializeOrDie();
+    auto messenger = brpc::get_client_side_messenger();
+    brpc::SocketOptions options;
+    options.user = messenger;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    BRPC_SCOPE_EXIT { socket->SetFailed(); };
+    auto& input = socket->fd_input_processor();
+    size_t index = 0;
+    auto cut = [&] { return input.CutInputMessage(messenger, &index, false); };
+
+    // Another request can rewrite the hint before either piece arrives.
+    for (auto incoming : {brpc::PROTOCOL_FLATBUFFERS_RPC, brpc::PROTOCOL_BAIDU_STD}) {
+        auto hint = incoming == brpc::PROTOCOL_BAIDU_STD ? brpc::PROTOCOL_FLATBUFFERS_RPC
+                                                        : brpc::PROTOCOL_BAIDU_STD;
+        char header[12]{};
+        memcpy(header, incoming == brpc::PROTOCOL_BAIDU_STD ? "PRPC" : "FRPC", 4);
+        socket->set_preferred_index(hint);
+        input.read_buf().append(header, 1);
+        ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        socket->set_preferred_index(brpc::PROTOCOL_STREAMING_RPC);
+        input.read_buf().append(header + 1, sizeof(header) - 1);
+        auto result = cut();
+        brpc::DestroyingPtr<brpc::InputMessageBase> message(result.message());
+        ASSERT_TRUE(result.is_ok());
+        EXPECT_NE(nullptr, message.get());
+        EXPECT_EQ(static_cast<size_t>(incoming), index);
+        EXPECT_TRUE(input.read_buf().empty());
+    }
+
+    socket->set_preferred_index(brpc::PROTOCOL_FLATBUFFERS_RPC);
+    input.read_buf().append("ST", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, cut().error());
+    EXPECT_EQ(static_cast<size_t>(brpc::PROTOCOL_STREAMING_RPC), index);
+    input.read_buf().append("OP", 2);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+    input.read_buf().clear();
+    input.read_buf().append("HULU", 4);
+    EXPECT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, cut().error());
+}
+#endif
 
 #define USE_UNIX_DOMAIN_SOCKET 1
 

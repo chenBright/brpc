@@ -412,8 +412,13 @@ urma_target_seg_t* GetPoolSegFor(void* buf) {
     return nullptr;
 }
 
+static void* GetPoolSegment(void* data) {
+    return GetPoolSegFor(data);
+}
+
 static void GlobalRelease() {
     g_urma_available.store(false, butil::memory_order_release);
+    butil::iobuf::get_urma_pool_segment.store(nullptr, butil::memory_order_release);
     if (g_mem_alloc_orig) {
         butil::iobuf::blockmem_allocate = g_mem_alloc_orig;
         g_mem_alloc_orig = nullptr;
@@ -611,6 +616,7 @@ static bool GlobalUrmaInitializeImpl() {
     g_mem_alloc_orig = butil::iobuf::blockmem_allocate;
     g_mem_dealloc_orig = butil::iobuf::blockmem_deallocate;
     g_default_block_size_orig = butil::GetDefaultBlockSize();
+    butil::iobuf::get_urma_pool_segment.store(GetPoolSegment, butil::memory_order_release);
     butil::iobuf::blockmem_allocate = PoolAllocate;
     butil::iobuf::blockmem_deallocate = PoolDeallocate;
     butil::SetDefaultBlockSize(g_pool_buffer_size);

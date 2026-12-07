@@ -20,8 +20,12 @@
 #include <dlfcn.h>                                // dlopen
 #include <pthread.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <memory>
+#include <utility>
 #include <vector>
 #include <gflags/gflags.h>
+#include "bthread/bthread.h"
 #include "butil/containers/flat_map.h"            // butil::FlatMap
 #include "butil/fd_guard.h"
 #include "butil/fd_utility.h"                     // butil::make_non_blocking
@@ -30,7 +34,9 @@
 #include "brpc/socket.h"
 #include "brpc/rdma/block_pool.h"
 #include "brpc/rdma/rdma_endpoint.h"
+#include "butil/errno.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rq_connection.h"
 #include "brpc/rdma/srq_receive_pool.h"
 #include "brpc/rdma/srq_worker.h"
 
@@ -90,6 +96,7 @@ static ibv_gid g_gid;
 static uint16_t g_lid;
 static uint32_t g_active_mtu = IBV_MTU_1024;
 static int g_max_sge = 0;
+static RdmaReadCapabilities g_read_caps{};
 static uint32_t g_vendor_id = 0;
 static bool g_srq_available = false;
 static uint8_t g_port_num = 1;
@@ -105,28 +112,25 @@ DEFINE_int32(rdma_port, 1, "The port number to use. For RoCE, it is always 1.");
 DEFINE_int32(rdma_gid_index, -1, "The GID index to use. -1 means using the last one.");
 DECLARE_bool(rdma_connect_srq);
 
-static ibv_device** g_devices = nullptr;
 static ibv_context* g_context = nullptr;
 static SocketId g_async_socket;
 static ibv_pd* g_pd = nullptr;
 static std::vector<ibv_mr*>* g_mrs = nullptr; // mr registered by brpc
 
-// A user buffer can outlive GlobalRelease(). Keep the lock valid for its
-// deleter and hold it through verbs operations before releasing the PD.
-static pthread_mutex_t g_user_mrs_lock = PTHREAD_MUTEX_INITIALIZER;
+enum class RegistrationKind { LEGACY_LOCAL, LOCAL, REMOTE_READ };
+static butil::IOBuf::MemoryRegistration::Rdma RegisterUserMemory(
+        void* buf, size_t len, RegistrationKind kind, int* error);
+
+// A null entry reserves the base during a verbs call. Any entry keeps the PD
+// and registry alive across GlobalRelease(), including for a late deleter.
 static butil::FlatMap<void*, ibv_mr*>* g_user_mrs = nullptr;
+static pthread_mutex_t g_user_mrs_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Store the original IOBuf memalloc and memdealloc functions
 static void* (*g_mem_alloc)(size_t) = nullptr;
 static void (*g_mem_dealloc)(void*) = nullptr;
 
 namespace {
-struct IbvDeviceDeleter {
-    void operator()(ibv_device** device_list) {
-      IbvFreeDeviceList(device_list);
-    }
-};
-
 struct IbvContextDeleter {
     void operator() (ibv_context* context) {
         IbvCloseDevice(context);
@@ -136,6 +140,7 @@ struct IbvContextDeleter {
 
 static void GlobalRelease() {
     g_rdma_available.store(false, butil::memory_order_release);
+    butil::iobuf::get_rdma_pool_keys.store(nullptr, butil::memory_order_release);
     usleep(100000);  // to avoid unload library too early
 
     // We do not set `g_async_socket' to failed explicitly to avoid
@@ -154,15 +159,17 @@ static void GlobalRelease() {
     {
         BAIDU_SCOPED_LOCK(g_user_mrs_lock);
         if (g_user_mrs != nullptr) {
-            for (const auto& entry : *g_user_mrs) {
-                IbvDeregMr(entry.second);
+            if (!g_user_mrs->empty()) {
+                // A live buffer or its retry still owns the registration.
+                LOG(WARNING) << "Retaining RDMA context for outstanding user memory";
+                return;
             }
             delete g_user_mrs;
             g_user_mrs = nullptr;
         }
     }
 
-    if (g_mrs) {
+    if (g_mrs != nullptr) {
         for (size_t i = 0; i < g_mrs->size(); ++i) {
             IbvDeregMr((*g_mrs)[i]);
         }
@@ -170,19 +177,13 @@ static void GlobalRelease() {
         g_mrs = nullptr;
     }
 
-    if (g_pd) {
+    if (g_pd != nullptr) {
         IbvDeallocPd(g_pd);
         g_pd = nullptr;
     }
-
-    if (g_context) {
+    if (g_context != nullptr) {
         IbvCloseDevice(g_context);
         g_context = nullptr;
-    }
-
-    if (g_devices) {
-        IbvFreeDeviceList(g_devices);
-        g_devices = nullptr;
     }
 }
 
@@ -191,20 +192,38 @@ void* UserExtendBlockPool(void* region_base, size_t region_size,
     return ExtendBlockPoolByUser(region_base, region_size, block_type);
 }
 
-uint32_t RdmaRegisterMemory(void* buf, size_t size) {
+static uint16_t LookupPoolKeys(const void* data, size_t size,
+                               butil::IOBuf::MemoryRegistration::Rdma* keys) {
+    uint16_t flags = GetRegionKeyFlags(data, size, keys);
+    if (flags != 0) {
+        return flags;
+    }
+    if (SrqReceivePool::GetRegionLKey(data, size, &keys->lkey)) {
+        return butil::IOBUF_BLOCK_FLAGS_LKEY;
+    }
+    return 0;
+}
+
+template <bool remote_read>
+static bool RegisterPoolRegion(void* buf, size_t size, butil::IOBuf::MemoryRegistration::Rdma* keys) {
     // Register the memory as callback in block_pool
     // The thread-safety should be guaranteed by the caller
-    ibv_mr* mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
-    if (!mr) {
+    int access = IBV_ACCESS_LOCAL_WRITE;
+    if (remote_read) {
+        access |= IBV_ACCESS_REMOTE_READ;
+    }
+    ibv_mr* mr = IbvRegMr(g_pd, buf, size, access | IBV_ACCESS_RELAXED_ORDERING);
+    if (mr == nullptr) {
         PLOG(WARNING) << "Do not support IBV_ACCESS_RELAXED_ORDERING for RDMA!!!";
-        mr = IbvRegMr(g_pd, buf, size, IBV_ACCESS_LOCAL_WRITE);
-        if (!mr) {
+        mr = IbvRegMr(g_pd, buf, size, access);
+        if (mr == nullptr) {
             PLOG(ERROR) << "Fail to register memory";
-            return 0;
+            return false;
         }
     }
     g_mrs->push_back(mr);
-    return mr->lkey;
+    *keys = {mr->lkey, remote_read ? mr->rkey : 0};
+    return true;
 }
 
 static void* BlockAllocate(size_t len) {
@@ -220,12 +239,50 @@ static void* BlockAllocate(size_t len) {
     return ptr;
 }
 
+template <bool remote_read>
+static butil::IOBuf::Block* CreateAppenderBlock(size_t block_size) {
+    if (block_size <= GetBlockSize(2)) {
+        return butil::iobuf::create_block(block_size);
+    }
+    // The fixed payload needs a dedicated MR when its block cannot fit in
+    // the pool. Keep its keys and its release callback on the IOBuf block.
+    const size_t payload_size = block_size - sizeof(butil::IOBuf::Block);
+    void* data = malloc(payload_size);
+    if (data == nullptr) {
+        return nullptr;
+    }
+    int error;
+    auto kind = remote_read ? RegistrationKind::REMOTE_READ : RegistrationKind::LOCAL;
+    auto keys = RegisterUserMemory(data, payload_size, kind, &error);
+    if (error != 0) {
+        free(data);
+        errno = error;
+        return nullptr;
+    }
+    uint16_t flags = butil::IOBUF_BLOCK_FLAGS_LKEY | butil::IOBUF_BLOCK_FLAGS_RDMA_RESERVED;
+    if (remote_read) {
+        flags |= butil::IOBUF_BLOCK_FLAGS_RKEY;
+    }
+    auto* block = butil::iobuf::create_user_block(
+            data, payload_size, ReclaimRegisteredAppenderBlock, {keys, nullptr}, flags, 0);
+    if (block == nullptr) {
+        ReclaimRegisteredAppenderBlock(data);
+        errno = ENOMEM;
+    }
+    return block;
+}
+
 void BlockDeallocate(void* buf) {
-    if (!buf) {
+    if (buf == nullptr) {
         errno = EINVAL;
         return;
     }
-    DeallocBlock(buf);
+    int saved_errno = errno;
+    if (DeallocBlock(buf) != 0 && errno == ERANGE) {
+        // An IOBuf allocated before RDMA initialization can outlive the hook change.
+        g_mem_dealloc(buf);
+        errno = saved_errno;
+    }
 }
 
 static void FindRdmaLid() {
@@ -375,7 +432,7 @@ static int ReadRdmaDynamicLib() {
     return 0;
 }
 
-static inline void ExitWithError() {
+static void ExitWithError() {
     GlobalRelease(); 
     exit(1);
 }
@@ -385,18 +442,19 @@ static inline void ExitWithError() {
  * available device if FLAGS_rdma_device is empty. Also, number of available
  * devices are written to `*num_available_devices`
  *
- * @param num_total Total number returned by ibv_open_devices
+ * @param devices Array returned by ibv_get_device_list
+ * @param num_total Number of entries in devices
  * @param num_available_devices Location to write num available
  * @return ibv_context* nullptr if no device available or device_name not match
  */
-static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
+static ibv_context* OpenDevice(ibv_device** devices, int num_total, int* num_available_devices) {
     *num_available_devices = 0;
     ibv_context* ret_context = nullptr;
     for (int i = 0; i < num_total; ++i) {
         std::unique_ptr<ibv_context, IbvContextDeleter> context{
-            IbvOpenDevice(g_devices[i]), IbvContextDeleter()};
-        const char* dev_name = IbvGetDeviceName(g_devices[i]);
-        if (!context) {
+            IbvOpenDevice(devices[i]), IbvContextDeleter()};
+        const char* dev_name = IbvGetDeviceName(devices[i]);
+        if (context == nullptr) {
             PLOG(ERROR) << "Fail to open rdma device " << dev_name;
             continue;
         }
@@ -413,7 +471,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
         }
 
         ++*num_available_devices;
-        if (ret_context) {
+        if (ret_context != nullptr) {
             continue;
         }
         if (!FLAGS_rdma_device.empty()) {
@@ -423,6 +481,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
                 g_gid_tbl_len = attr.gid_tbl_len;
                 g_lid = attr.lid;
                 g_active_mtu = attr.active_mtu;
+                g_read_caps.max_message_size = attr.max_msg_sz;
             } else {
                 LOG(INFO) << "Device name not match: " << context->device->name
                           << " vs " << FLAGS_rdma_device;
@@ -433,6 +492,7 @@ static ibv_context* OpenDevice(int num_total, int* num_available_devices) {
             g_gid_tbl_len = attr.gid_tbl_len;
             g_lid = attr.lid;
             g_active_mtu = attr.active_mtu;
+            g_read_caps.max_message_size = attr.max_msg_sz;
         }
     }
     return ret_context;
@@ -457,9 +517,10 @@ static void GlobalRdmaInitializeOrDieImpl() {
         ExitWithError();
     }
 
-    int num = 0;
-    g_devices = IbvGetDeviceList(&num);
-    if (num == 0) {
+    int num_devices = 0;
+    std::unique_ptr<ibv_device*, decltype(IbvFreeDeviceList)> devices(
+        IbvGetDeviceList(&num_devices), IbvFreeDeviceList);
+    if (num_devices <= 0 || devices == nullptr) {
         LOG(ERROR) << "Fail to find rdma device";
         ExitWithError();
     }
@@ -467,9 +528,9 @@ static void GlobalRdmaInitializeOrDieImpl() {
     // Find the first active port
     g_port_num = FLAGS_rdma_port;
     int available_devices;
-    g_context = OpenDevice(num, &available_devices);
+    g_context = OpenDevice(devices.get(), num_devices, &available_devices);
 
-    if (!g_context) {
+    if (g_context == nullptr) {
         LOG(ERROR) << "Fail to find available RDMA device " << FLAGS_rdma_device;
         ExitWithError();
     }
@@ -492,7 +553,7 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     // Create protection domain
     g_pd = IbvAllocPd(g_context);
-    if (!g_pd) {
+    if (g_pd == nullptr) {
         PLOG(ERROR) << "Fail to allocate protection domain";
         ExitWithError();
     }
@@ -521,6 +582,11 @@ static void GlobalRdmaInitializeOrDieImpl() {
     } else {
         g_max_sge = attr.max_sge;
     }
+    g_read_caps.max_sge = std::max(0, attr.max_sge_rd);
+    g_read_caps.initiator_depth = std::min(255, std::max(0, attr.max_qp_init_rd_atom));
+    g_read_caps.responder_depth = std::min(255, std::max(0, attr.max_qp_rd_atom));
+    g_read_caps.max_qp_wr = std::max(0, attr.max_qp_wr);
+    g_read_caps.max_cqe = std::max(0, attr.max_cqe);
     g_vendor_id = attr.vendor_id;
     g_srq_available = ValidateSrqOptions() && ValidateSrqDevice(attr);
     if (FLAGS_rdma_connect_srq && FLAGS_rdma_use_polling) {
@@ -530,7 +596,11 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     // Initialize RDMA memory pool (block_pool)
     butil::SetDefaultBlockSize(GetRdmaBlockSize());
-    if (!InitBlockPool(RdmaRegisterMemory)) {
+    bool allow_read = RqConnection::CanNegotiateRead();
+    auto pool_access = allow_read ? butil::IOBuf::RdmaAccess::REMOTE_READ
+                                  : butil::IOBuf::RdmaAccess::LOCAL_ONLY;
+    if (!InitBlockPoolWithRdmaKeys(
+            allow_read ? RegisterPoolRegion<true> : RegisterPoolRegion<false>, pool_access)) {
         PLOG(ERROR) << "Fail to initialize RDMA memory pool";
         ExitWithError();
     }
@@ -557,9 +627,12 @@ static void GlobalRdmaInitializeOrDieImpl() {
 
     g_mem_alloc = butil::iobuf::blockmem_allocate;
     g_mem_dealloc = butil::iobuf::blockmem_deallocate;
+    butil::iobuf::get_rdma_pool_keys.store(LookupPoolKeys, butil::memory_order_release);
     butil::iobuf::blockmem_allocate = BlockAllocate;
     butil::iobuf::blockmem_deallocate = BlockDeallocate;
-    g_rdma_available.store(true, butil::memory_order_relaxed);
+    butil::iobuf::create_appender_block =
+        allow_read ? CreateAppenderBlock<true> : CreateAppenderBlock<false>;
+    g_rdma_available.store(true, butil::memory_order_release);
 }
 
 static pthread_once_t initialize_rdma_once = PTHREAD_ONCE_INIT;
@@ -572,45 +645,187 @@ void GlobalRdmaInitializeOrDie() {
     }
 }
 
-uint32_t RegisterMemoryForRdma(void* buf, size_t len) {
-    BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-    if (!g_user_mrs || !IsRdmaAvailable()) {
-        errno = ENODEV;
-        return 0;
+static butil::IOBuf::MemoryRegistration::Rdma RegisterUserMemory(
+        void* buf, size_t len, RegistrationKind kind, int* error) {
+    if (buf == nullptr || len == 0 || len - 1 > UINTPTR_MAX - reinterpret_cast<uintptr_t>(buf)) {
+        *error = errno = EINVAL;
+        return {};
     }
-    ibv_mr* mr = IbvRegMr(g_pd, buf, len, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_RELAXED_ORDERING);
-    if (!mr) {
-        PLOG(WARNING) << "Do not support IBV_ACCESS_RELAXED_ORDERING for RDMA!!!";
-        mr = IbvRegMr(g_pd, buf, len, IBV_ACCESS_LOCAL_WRITE);
-        if (!mr) {
-            PLOG(ERROR) << "Fail to register memory";
-            return 0;
+    // Reserve the base before registering. A duplicate (including a pending
+    // deregistration) must never create a second MR that needs rolling back.
+    {
+        BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+        if (!IsRdmaAvailable() || g_user_mrs == nullptr) {
+            *error = errno = ENODEV;
+            return {};
+        }
+        if (g_user_mrs->seek(buf) != nullptr) {
+            *error = errno = EEXIST;
+            return {};
+        }
+        if (g_user_mrs->insert(buf, nullptr) == nullptr) {
+            *error = errno = ENOMEM;
+            return {};
         }
     }
-    if (g_user_mrs->insert(buf, mr)) {
-        return mr->lkey;
+    int access = IBV_ACCESS_LOCAL_WRITE;
+    if (kind == RegistrationKind::REMOTE_READ) {
+        access |= IBV_ACCESS_REMOTE_READ;
     }
-    LOG(WARNING) << "Fail to insert to user mr maps (now there are "
-                 << g_user_mrs->size() << " mrs already";
-    if (IbvDeregMr(mr)) {
-        PLOG(ERROR) << "Failed to deregister memory";
+    ibv_mr* mr = IbvRegMr(g_pd, buf, len, access | IBV_ACCESS_RELAXED_ORDERING);
+    if (mr == nullptr) {
+        PLOG(WARNING) << "Retrying memory registration without relaxed ordering";
+        mr = IbvRegMr(g_pd, buf, len, access);
+        if (mr == nullptr) {
+            int saved_errno = errno;
+            PLOG(ERROR) << "Fail to register memory";
+            BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+            g_user_mrs->erase(buf);
+            *error = errno = saved_errno;
+            return {};
+        }
     }
-    return 0;
+    if (kind == RegistrationKind::LEGACY_LOCAL && mr->lkey == 0) {
+        // This API reports zero as failure and its caller can immediately
+        // free the buffer. Finish undoing this unusable MR before returning.
+        while (IbvDeregMr(mr) != 0) {
+            LOG_EVERY_SECOND(ERROR) << "Retrying deregistration of zero-lkey MR at " << buf;
+            bthread_usleep(100000);
+        }
+        BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+        g_user_mrs->erase(buf);
+        *error = errno = EINVAL;
+        return {};
+    }
+    BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+    *g_user_mrs->seek(buf) = mr;
+    *error = 0;
+    return {mr->lkey, kind == RegistrationKind::REMOTE_READ ? mr->rkey : 0};
+}
+
+uint32_t RegisterMemoryForRdma(void* buf, size_t len) {
+    int error;
+    return RegisterUserMemory(buf, len, RegistrationKind::LEGACY_LOCAL, &error).lkey;
+}
+
+butil::IOBuf::MemoryRegistration::Rdma RegisterMemoryForRdma(void* buf, size_t len, int* error) {
+    if (error == nullptr) {
+        errno = EINVAL;
+        return {};
+    }
+    return RegisterUserMemory(buf, len, RegistrationKind::REMOTE_READ, error);
+}
+
+int TryDeregisterMemoryForRdma(void* buf) {
+    ibv_mr* mr;
+    {
+        BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+        if (g_user_mrs == nullptr) {
+            return ENODEV;
+        }
+        auto* entry = g_user_mrs->seek(buf);
+        if (entry == nullptr) {
+            return ENOENT;
+        }
+        if (*entry == nullptr) {
+            return EBUSY;
+        }
+        mr = *entry;
+        // Reserve this address until verbs finishes. Operations on other MRs
+        // can still proceed while the kernel unpins this one.
+        *entry = nullptr;
+    }
+    int rc = IbvDeregMr(mr);
+    int error = rc >= 0 ? rc : (errno != 0 ? errno : EIO);
+    BAIDU_SCOPED_LOCK(g_user_mrs_lock);
+    if (error == 0) {
+        g_user_mrs->erase(buf);
+    } else {
+        *g_user_mrs->seek(buf) = mr;
+    }
+    return error;
+}
+
+namespace {
+
+struct RegionReclaimer {
+    void* base;
+    std::function<int(void*)> deregister;
+    std::unique_ptr<void, std::function<void(void*)>> allocation;
+    bool deregistration_failed = false;
+
+    bool TryDeregister() {
+        int rc = deregister(base);
+        if (rc != 0) {
+            LOG_EVERY_SECOND(ERROR) << "Failed to deregister RDMA memory at "
+                                    << base << ": " << berror(rc);
+            deregistration_failed = true;
+            return false;
+        }
+        return true;
+    }
+
+    static void* Run(void* arg) {
+        std::unique_ptr<RegionReclaimer> region(static_cast<RegionReclaimer*>(arg));
+        do {
+            if (region->deregistration_failed) {
+                bthread_usleep(100000);
+            }
+        } while (!region->TryDeregister());
+        return nullptr;
+    }
+};
+
+void StartReclaimTask(RegionReclaimer&& region) {
+    auto pending = new RegionReclaimer(std::move(region));
+    bthread_attr_t attr = BTHREAD_ATTR_NORMAL;
+    attr.tag = BTHREAD_TAG_DEFAULT;
+    bthread_t tid;
+    int rc = bthread_start_background(&tid, &attr, RegionReclaimer::Run, pending);
+    if (rc != 0) {
+        LOG_EVERY_SECOND(ERROR) << "Reclaiming RDMA memory inline after bthread start failed: "
+                                << berror(rc);
+        RegionReclaimer::Run(pending);
+    }
+}
+
+}  // namespace
+
+void detail::ReleaseRegisteredRegion(void* base, std::function<int(void*)> deregister,
+                                     std::unique_ptr<void, std::function<void(void*)>> allocation,
+                                     bool in_background) {
+    RegionReclaimer region{base, std::move(deregister), std::move(allocation)};
+    if (in_background || !region.TryDeregister()) {
+        StartReclaimTask(std::move(region));
+    }
+}
+
+void ReclaimRegisteredAppenderBlock(void* base) {
+    detail::ReleaseRegisteredRegion(base, TryDeregisterMemoryForRdma, {base, free},
+                                    /*in_background=*/true);
+}
+
+void ReleaseRegisteredMemory(void* base, std::function<void(void*)> free_memory) {
+    int error = TryDeregisterMemoryForRdma(base);
+    if (error == 0) {
+        free_memory(base);
+        return;
+    }
+    LOG_EVERY_SECOND(WARNING) << "Retrying deregistration of RDMA memory at "
+                              << base << ": " << berror(error);
+    StartReclaimTask({base, TryDeregisterMemoryForRdma, {base, std::move(free_memory)},
+                      /*deregistration_failed=*/true});
 }
 
 void DeregisterMemoryForRdma(void* buf) {
-    BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-    if (g_user_mrs == nullptr) {
-        return;
+    int error = TryDeregisterMemoryForRdma(buf);
+    if (error != 0 && error != ENODEV) {
+        LOG(WARNING) << "Failed to deregister memory at " << buf << ": " << berror(error);
     }
-    ibv_mr* mr = nullptr;
-    if (g_user_mrs->erase(buf, &mr) == 0) {
-        LOG(WARNING) << "Try to deregister a buffer which is not registered";
-        return;
-    }
-    if (IbvDeregMr(mr) != 0) {
-        PLOG(ERROR) << "Failed to deregister memory at: " << buf;
-    }
+}
+
+const RdmaReadCapabilities& GetRdmaReadCapabilities() {
+    return g_read_caps;
 }
 
 int GetRdmaMaxSge() {
@@ -639,12 +854,12 @@ ibv_pd* GetRdmaPd() {
 
 uint32_t GetLKey(void* buf) {
     BAIDU_SCOPED_LOCK(g_user_mrs_lock);
-    if (!g_user_mrs) {
+    if (g_user_mrs == nullptr) {
         return 0;
     }
-    ibv_mr** mr_ptr = g_user_mrs->seek(buf);
-    if (mr_ptr) {
-        return (*mr_ptr)->lkey;
+    auto* entry = g_user_mrs->seek(buf);
+    if (entry != nullptr && *entry != nullptr) {
+        return (*entry)->lkey;
     }
     return 0;
 }
@@ -717,7 +932,9 @@ void ReleasePollingModeWithTag(bthread_tag_t tag) {
 #else
 
 #include <stdlib.h>
+#include <algorithm>
 #include "butil/logging.h"
+#include "butil/scoped_lock.h"
 
 namespace brpc {
 namespace rdma {

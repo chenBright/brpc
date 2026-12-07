@@ -30,6 +30,10 @@
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/input_messenger.h"
 #include "brpc/transport_factory.h"
+#if BRPC_WITH_RDMA
+#include "brpc/policy/baidu_rpc_protocol.h"
+#include "brpc/policy/flatbuffers_protocol.h"
+#endif
 
 namespace brpc {
 
@@ -149,8 +153,7 @@ void InputMessenger::OnNewMessages(Socket* m) {
             }
         }
 
-        if (processor.ProcessNewMessage(nr, read_eof, received_us,
-                                        base_realtime, last_msg) < 0) {
+        if (processor.ProcessNewMessage(nr, read_eof, received_us, base_realtime, last_msg) < 0) {
             return;
         }
     }
@@ -211,6 +214,35 @@ InputMessenger::~InputMessenger() {
     _capacity = 0;
 }
 
+#if BRPC_WITH_RDMA
+void InputMessenger::CacheReadHandler(int index) {
+    auto& handler = _handlers[index];
+    auto cache = [&](ProtocolType type, butil::atomic<ReadHandler>& entry,
+                     InputMessageHandler::Verify verify, InputMessageHandler::Process request,
+                     InputMessageHandler::Process response) {
+        if ((!_non_protocol && index != type) ||
+            entry.load(butil::memory_order_relaxed).index != -EPROTO) {
+            return;
+        }
+        ReadHandler result{index, handler.process == request || handler.process == response};
+        if (handler.verify != nullptr && handler.verify != verify) {
+            result = {-EPROTONOSUPPORT, false};
+        }
+        entry.store(result, butil::memory_order_release);
+    };
+    if (handler.parse == policy::ParseRpcMessage) {
+        cache(PROTOCOL_BAIDU_STD, _prpc_read_handler, policy::VerifyRpcRequest,
+              policy::ProcessRpcRequest, policy::ProcessRpcResponse);
+    }
+#if BRPC_WITH_FLATBUFFERS
+    if (handler.parse == policy::ParseFlatBuffersMessage) {
+        cache(PROTOCOL_FLATBUFFERS_RPC, _frpc_read_handler, policy::VerifyFlatBuffersRequest,
+              policy::ProcessFlatBuffersRequest, policy::ProcessFlatBuffersResponse);
+    }
+#endif
+}
+#endif
+
 int InputMessenger::AddHandler(const InputMessageHandler& handler) {
     if (handler.parse == nullptr || handler.process == nullptr 
             || handler.name == nullptr) {
@@ -242,6 +274,9 @@ int InputMessenger::AddHandler(const InputMessageHandler& handler) {
     if (_handlers[index].parse == nullptr) {
         // The same protocol might be added more than twice
         _handlers[index] = handler;
+#if BRPC_WITH_RDMA
+        CacheReadHandler(index);
+#endif
     } else if (_handlers[index].parse != handler.parse 
                || _handlers[index].process != handler.process) {
         CHECK(_handlers[index].parse == handler.parse);
@@ -282,6 +317,9 @@ int InputMessenger::AddNonProtocolHandler(const InputMessageHandler& handler) {
         return -1;
     }
     _handlers[index] = handler;
+#if BRPC_WITH_RDMA
+    CacheReadHandler(index);
+#endif
     _max_index.store(index, butil::memory_order_release);
     return 0;
 }

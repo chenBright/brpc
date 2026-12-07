@@ -52,7 +52,8 @@ enum Errno {
     EITP                    = 2006;  // Failed Itp response
     ESHUTDOWNWRITE          = 2007;  // Shutdown write of socket
 
-    // Errno related to RDMA (may happen at both sides)
+    // Errno related to RDMA
     ERDMA                   = 3001;  // RDMA verbs error
-    ERDMAMEM                = 3002;  // Memory not registered for RDMA    
+    ERDMAMEM                = 3002;  // Memory not registered for RDMA
+    ERDMAREADALLOC          = 3003;  // Server could not allocate the RDMA READ request attachment
 }

@@ -16,19 +16,24 @@
 // under the License.
 
 #include <gtest/gtest.h>
+#include <stdexcept>
 #include <sys/types.h>
+#include <sys/mman.h>                  // mmap
 #include <sys/socket.h>                // socketpair
 #include <errno.h>                     // errno
 #include <fcntl.h>                     // O_RDONLY
 #include <stdlib.h>
 #include <memory>
 #include <cstring>
+#include <type_traits>
+#include <utility>
 #if HAS_NLOHMANN_JSON
 #include <nlohmann/json.hpp>
 #endif // HAS_NLOHMANN_JSON
 #include <butil/files/temp_file.h>      // TempFile
 #include <butil/containers/flat_map.h>
 #include <butil/macros.h>
+#include <butil/memory/scope_guard.h>
 #include <butil/time.h>                 // Timer
 #include <butil/fd_utility.h>           // make_non_blocking
 #include <butil/iobuf.h>
@@ -60,7 +65,7 @@ extern IOBuf::Block* get_portal_next(IOBuf::Block const* b);
 
 namespace {
 
-const size_t BLOCK_OVERHEAD = 32; //impl dependent
+constexpr size_t BLOCK_OVERHEAD = sizeof(butil::IOBuf::Block);
 const size_t DEFAULT_PAYLOAD = butil::GetDefaultBlockSize() - BLOCK_OVERHEAD;
 
 void check_tls_block() {
@@ -351,29 +356,19 @@ TEST_F(IOBufTest, reserve) {
     ASSERT_EQ("orang" + s2 + s1, b.to_string());
 }
 
-#ifndef BUTIL_USE_ASAN
-// ASan will detect heap-buffer-overflow error casued by FakeBlock.
-struct FakeBlock {
-    int nshared;
-    FakeBlock() : nshared(1) {}
-};
-
 TEST_F(IOBufTest, iobuf_as_queue) {
     install_debug_allocator();
 
-    // If INITIAL_CAP gets bigger, creating butil::IOBuf::Block are very
-    // small. Since We don't access butil::IOBuf::Block::data in this case.
-    // We replace butil::IOBuf::Block with FakeBlock with only nshared (in
-    // the same offset)
-    FakeBlock* blocks[butil::IOBuf::INITIAL_CAP+16];
+    char data[] = "0123456";
+    size_t length = sizeof(data) - 1;
+    butil::IOBuf blocks[butil::IOBuf::INITIAL_CAP+16];
     const size_t NBLOCKS = ARRAY_SIZE(blocks);
     butil::IOBuf::BlockRef r[NBLOCKS];
-    const size_t LENGTH = 7UL;
     for (size_t i = 0; i < NBLOCKS; ++i) {
-        ASSERT_TRUE((blocks[i] = new FakeBlock));
+        ASSERT_EQ(0, blocks[i].append_user_data(data, sizeof(data), [](void*) {}));
         r[i].offset = 1;
-        r[i].length = LENGTH;
-        r[i].block = (butil::IOBuf::Block*)blocks[i];
+        r[i].length = length;
+        r[i].block = blocks[i]._front_ref().block;
     }
 
     butil::IOBuf p;
@@ -386,7 +381,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
     // Add one ref
     p._push_back_ref(r[0]);
     ASSERT_EQ(1UL, p._ref_num());
-    ASSERT_EQ(LENGTH, p.length());
+    ASSERT_EQ(length, p.length());
     ASSERT_EQ(r[0], p._front_ref());
     ASSERT_EQ(r[0], p._back_ref());
     ASSERT_EQ(r[0], p._ref_at(0));
@@ -395,7 +390,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
     // Add second ref
     p._push_back_ref(r[1]);
     ASSERT_EQ(2UL, p._ref_num());
-    ASSERT_EQ(LENGTH*2, p.length());
+    ASSERT_EQ(length*2, p.length());
     ASSERT_EQ(r[0], p._front_ref());
     ASSERT_EQ(r[1], p._back_ref());
     ASSERT_EQ(r[0], p._ref_at(0));
@@ -405,7 +400,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
     // Pop a ref
     ASSERT_EQ(0, p._pop_front_ref());
     ASSERT_EQ(1UL, p._ref_num());
-    ASSERT_EQ(LENGTH, p.length());
+    ASSERT_EQ(length, p.length());
     
     ASSERT_EQ(r[1], p._front_ref());
     ASSERT_EQ(r[1], p._back_ref());
@@ -422,7 +417,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
     for (size_t i = 0; i < butil::IOBuf::INITIAL_CAP+2; ++i) {
         p._push_back_ref(r[i+2]);
         ASSERT_EQ(i+1, p._ref_num());
-        ASSERT_EQ(p._ref_num()*LENGTH, p.length());
+        ASSERT_EQ(p._ref_num()*length, p.length());
         ASSERT_EQ(r[2], p._front_ref()) << i;
         ASSERT_EQ(r[i+2], p._back_ref());
         for (size_t j = 0; j <= i; j+=std::max(1UL, i/20) /*not check all*/) {
@@ -437,7 +432,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
         const size_t last_ref_num = p._ref_num();
         ASSERT_EQ(0, p._pop_front_ref());
         ASSERT_EQ(last_ref_num, p._ref_num()+1);
-        ASSERT_EQ(p._ref_num()*LENGTH, p.length());
+        ASSERT_EQ(p._ref_num()*length, p.length());
         const size_t f = saved_ref_num - p._ref_num() + 2;
         ASSERT_EQ(r[f], p._front_ref());
         ASSERT_EQ(r[saved_ref_num+1], p._back_ref());
@@ -453,13 +448,7 @@ TEST_F(IOBufTest, iobuf_as_queue) {
     ASSERT_EQ(0UL, p._ref_num());
     ASSERT_EQ(0UL, p.length());
     //ASSERT_EQ(1, r[saved_ref_num+1].block->nshared);
-
-    // Delete blocks
-    for (size_t i = 0; i < NBLOCKS; ++i) {
-        delete blocks[i];
-    }
 }
-#endif // BUTIL_USE_ASAN
 
 TEST_F(IOBufTest, iobuf_sanity) {
     install_debug_allocator();
@@ -1485,6 +1474,103 @@ TEST_F(IOBufTest, appender) {
     ASSERT_EQ(str, buf3);
 }
 
+TEST_F(IOBufTest, appender_fixed_block_size) {
+    butil::IOBufAppender::Options options;
+    options.block_size = 3;
+    butil::IOBufAppender out(options);
+    ASSERT_EQ(0, out.append("abcdefg", 7));
+    butil::IOBuf dst;
+    out.move_to(dst);
+    ASSERT_EQ(3u, dst.backing_block_num());
+    EXPECT_EQ("abc", dst.backing_block(0));
+    EXPECT_EQ("def", dst.backing_block(1));
+    EXPECT_EQ("g", dst.backing_block(2));
+    ASSERT_EQ(0, out.push_back('h'));
+    EXPECT_EQ("h", out.buf());
+
+    size_t max_size = butil::IOBuf::MAX_USER_DATA_SIZE;
+    size_t requested = 0;
+    options.block_size = max_size + 1;
+    options.block_allocator = [&](size_t size, butil::IOBuf*) -> void* {
+        requested = size;
+        return nullptr;
+    };
+    butil::IOBufAppender capped(options);
+    ASSERT_EQ(0, capped.push_back('x'));
+    EXPECT_EQ(max_size, requested);
+    EXPECT_EQ("x", capped.buf());
+}
+
+TEST_F(IOBufTest, appender_moves_partial_blocks) {
+    using Appender = butil::IOBufAppender;
+    static_assert(!std::is_copy_constructible<Appender>::value &&
+                  !std::is_copy_assignable<Appender>::value, "IOBufAppender owns its blocks");
+    static_assert(std::is_nothrow_move_constructible<Appender>::value &&
+                  std::is_nothrow_move_assignable<Appender>::value, "IOBufAppender must move");
+
+    char storage[4]{};
+    int allocations = 0;
+    int releases = 0;
+    Appender source({sizeof(storage), [&](size_t size, butil::IOBuf* block) -> void* {
+        if (++allocations > 1) {
+            return nullptr;
+        }
+        EXPECT_EQ(0, block->append_user_data_with_rdma_keys(
+            storage, size, [&](void*) { ++releases; }, {1, 2}));
+        return storage;
+    }});
+    ASSERT_EQ(0, source.append("ab", 2));
+    Appender dest(std::move(source));
+    ASSERT_EQ(0, dest.append("cde", 3));
+    EXPECT_EQ(2, allocations);
+    EXPECT_EQ("abcd", std::string(storage, 4));
+    EXPECT_EQ(0, releases);
+
+    Appender tls;
+    ASSERT_EQ(0, tls.push_back('x'));
+    dest = std::move(tls);
+    EXPECT_EQ(1, releases);
+    ASSERT_EQ(0, tls.push_back('y'));
+    std::string tail(DEFAULT_PAYLOAD * 2, 'z');
+    ASSERT_EQ(0, dest.append(tail));
+    EXPECT_EQ("x" + tail, dest.buf());
+    EXPECT_EQ("y", tls.buf());
+}
+
+TEST_F(IOBufTest, appender_uses_owned_blocks_then_falls_back_on_miss) {
+    char storage[2][4];
+    int requests = 0;
+    int releases = 0;
+    butil::IOBufAppender::Options options;
+    options.block_size = sizeof(storage[0]);
+    options.block_allocator = [&](size_t size, butil::IOBuf* block) -> void* {
+        EXPECT_EQ(sizeof(storage[0]), size);
+        if (++requests > 2) {
+            return nullptr;
+        }
+        char* data = storage[requests - 1];
+        EXPECT_EQ(0, block->append_user_data(data, size, [&](void*) { ++releases; }));
+        return data;
+    };
+    butil::IOBufAppender out(options);
+    ASSERT_EQ(0, out.append("abcde", 5));
+    ASSERT_EQ(2u, out.buf().backing_block_num());
+    EXPECT_EQ(storage[0], out.buf().backing_block(0).data());
+    EXPECT_EQ(storage[1], out.buf().backing_block(1).data());
+    EXPECT_EQ("e", out.buf().backing_block(1));
+    std::string tail(DEFAULT_PAYLOAD * 2, 'z');
+    ASSERT_EQ(0, out.append(tail));
+    butil::IOBuf dst, slice;
+    out.move_to(dst);
+    EXPECT_EQ(3, requests);
+    EXPECT_TRUE(dst.equals("abcde" + tail));
+    ASSERT_EQ(1u, dst.append_to(&slice, 1, 4));
+    dst.clear();
+    EXPECT_EQ(1, releases);
+    slice.clear();
+    EXPECT_EQ(2, releases);
+}
+
 TEST_F(IOBufTest, appender_perf) {
     const size_t N1 = 100000;
     butil::Timer tm1;
@@ -1770,6 +1856,199 @@ TEST_F(IOBufTest, append_stateful_user_data_with_meta) {
     EXPECT_TRUE(weak_data.expired());
 }
 
+TEST_F(IOBufTest, append_empty_user_data_releases_immediately) {
+    butil::IOBuf buf;
+    char data = 'x';
+    int releases = 0;
+    auto deleter = [&](void* ptr) {
+        EXPECT_EQ(&data, ptr);
+        ++releases;
+    };
+    EXPECT_EQ(0, buf.append_user_data_with_meta(&data, 0, deleter, 17));
+    EXPECT_EQ(1, releases);
+    EXPECT_EQ(0u, buf.backing_block_num());
+    EXPECT_EQ(0, buf.append_user_data_with_rdma_keys(&data, 0, deleter, {17, 27}));
+    EXPECT_EQ(2, releases);
+    EXPECT_EQ(0u, buf.backing_block_num());
+}
+
+TEST_F(IOBufTest, registered_block_keys_are_shared_by_slices) {
+    butil::IOBuf::MemoryRegistration::Rdma key_pairs[] = {{0, 0}, {17, 27}};
+    for (auto keys : key_pairs) {
+        char data[] = "abcdef";
+        int releases = 0;
+        auto deleter = [&](void* ptr) {
+            EXPECT_EQ(data, ptr);
+            ++releases;
+        };
+        butil::IOBuf buf;
+        ASSERT_EQ(0, buf.append_user_data_with_rdma_keys(data, 6, deleter, keys));
+        auto ext = buf._front_ref().block->ext();
+        ASSERT_NE(nullptr, ext);
+
+        butil::IOBuf slice;
+        ASSERT_EQ(3u, buf.append_to(&slice, 3, 2));
+        butil::SingleIOBuf shared;
+        ASSERT_TRUE(shared.assign(slice, 3));
+        buf.clear();
+        slice.clear();
+        EXPECT_EQ(0, releases);
+        EXPECT_EQ(static_cast<void*>(data + 2), shared.get_begin());
+        auto block = shared.get_cur_ref().block;
+        EXPECT_EQ(static_cast<void*>(block + 1), block->user_ext());
+        EXPECT_EQ(static_cast<butil::IOBuf::MemoryRegistration*>(block->user_ext()), ext);
+        EXPECT_NE(0u, block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
+        EXPECT_NE(0u, block->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
+        ASSERT_EQ(ext, block->ext());
+        EXPECT_EQ(keys.lkey, ext->rdma.lkey);
+        EXPECT_EQ(keys.rkey, ext->rdma.rkey);
+        EXPECT_EQ(nullptr, ext->urma_segment);
+        shared.append_to(&slice);
+        EXPECT_EQ(0u, slice.get_first_data_meta());
+        EXPECT_EQ("cde", slice.to_string());
+        shared.reset();
+        EXPECT_EQ(0, releases);
+        slice.clear();
+        EXPECT_EQ(1, releases);
+    }
+}
+
+#if SIZE_MAX > UINT32_MAX
+TEST_F(IOBufTest, large_user_block_offsets_and_shared_lengths) {
+    size_t high_offset = size_t{1} << 31;
+    size_t n = high_offset + 4096;
+    // Reserve address space only. Slicing and sharing never touch the pages.
+    void* base = mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        GTEST_SKIP() << "Cannot reserve a 2 GiB address range: " << strerror(errno);
+    }
+    BRPC_SCOPE_EXIT { munmap(base, n); };
+    int releases = 0;
+    butil::IOBuf source;
+    ASSERT_EQ(0, source.append_user_data(base, n, [&](void*) { ++releases; }));
+    butil::IOBuf shared(source);
+    shared.append(source);
+    ASSERT_EQ(2u, shared.backing_block_num());
+    EXPECT_EQ(n * 2, shared.length());
+    shared.append(source);
+    ASSERT_EQ(3u, shared.backing_block_num());
+    EXPECT_EQ(n * 3, shared.length());
+    shared.clear();
+
+    butil::IOBuf tail;
+    ASSERT_EQ(n - high_offset, source.append_to(&tail, n, high_offset));
+    ASSERT_EQ(1u, tail.backing_block_num());
+    EXPECT_EQ(high_offset, tail._front_ref().offset);
+    EXPECT_EQ(n - high_offset, tail.length());
+    shared = tail;
+    tail.clear();
+    source.clear();
+    EXPECT_EQ(0, releases);
+    EXPECT_EQ(static_cast<void*>(static_cast<char*>(base) + high_offset), shared.fetch1());
+    shared.clear();
+    EXPECT_EQ(1, releases);
+}
+#endif
+
+TEST_F(IOBufTest, legacy_meta_skips_transport_pool_lookups) {
+    char data = 'a';
+    static char pool_data;
+    static int rdma_lookups;
+    static int urma_lookups;
+    auto rdma_probe = butil::iobuf::get_rdma_pool_keys.exchange(
+        nullptr, butil::memory_order_acq_rel);
+    auto urma_probe = butil::iobuf::get_urma_pool_segment.exchange(
+        nullptr, butil::memory_order_acq_rel);
+    BRPC_SCOPE_EXIT {
+        butil::iobuf::get_rdma_pool_keys.store(rdma_probe, butil::memory_order_release);
+        butil::iobuf::get_urma_pool_segment.store(urma_probe, butil::memory_order_release);
+    };
+    // Metadata supplied before transport initialization does not supply a fixed key.
+    butil::IOBuf plain;
+    ASSERT_EQ(0, plain.append_user_data_with_meta(&data, 1, [](void*) {}, 123));
+    auto plain_block = plain._front_ref().block;
+    auto plain_ext = plain_block->ext();
+    ASSERT_NE(nullptr, plain_ext);
+    EXPECT_EQ(static_cast<void*>(plain_block + 1), plain_block->user_ext());
+    EXPECT_EQ(static_cast<butil::IOBuf::MemoryRegistration*>(plain_block->user_ext()), plain_ext);
+    butil::iobuf::get_rdma_pool_keys.store(
+        [](const void* p, size_t size, butil::IOBuf::MemoryRegistration::Rdma* keys) -> uint16_t {
+            if (p != &pool_data || size != 1) {
+                return 0;
+            }
+            ++rdma_lookups;
+            *keys = {71, 0};
+            return butil::IOBUF_BLOCK_FLAGS_LKEY;
+        },
+        butil::memory_order_release);
+    butil::iobuf::get_urma_pool_segment.store(
+        [](void* p) -> void* {
+            if (p != &pool_data) {
+                return nullptr;
+            }
+            ++urma_lookups;
+            return p;
+        },
+        butil::memory_order_release);
+    EXPECT_EQ(0, plain_block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
+    EXPECT_EQ(nullptr, plain_ext->urma_segment);
+    EXPECT_EQ(123u, plain.get_first_data_meta());
+    uint64_t values[] = {0, 123, UINT64_C(0x123456789abcdef0)};
+    for (uint64_t value : values) {
+        butil::IOBuf buf;
+        ASSERT_EQ(0, buf.append_user_data_with_meta(&data, 1, [](void*) {}, value));
+        auto block = buf._front_ref().block;
+        EXPECT_EQ(value, buf.get_first_data_meta());
+        EXPECT_EQ(0, block->flags & (butil::IOBUF_BLOCK_FLAGS_LKEY | butil::IOBUF_BLOCK_FLAGS_RKEY));
+        auto ext = block->ext();
+        ASSERT_NE(nullptr, ext);
+        EXPECT_EQ(0u, ext->rdma.lkey);
+        EXPECT_EQ(nullptr, ext->urma_segment);
+    }
+
+    struct {
+        uint64_t meta;
+        bool expect_rdma_lookup;
+        bool expect_urma_lookup;
+    } cases[] = {
+        {0, true, true},
+        {123, false, false},
+        {UINT32_MAX, false, false},
+        {UINT64_C(1) << 32, true, false},
+    };
+    for (auto c : cases) {
+        SCOPED_TRACE(c.meta);
+        rdma_lookups = 0;
+        urma_lookups = 0;
+        butil::IOBuf pooled;
+        ASSERT_EQ(0, pooled.append_user_data_with_meta(&pool_data, 1, [](void*) {}, c.meta));
+        EXPECT_EQ(c.expect_rdma_lookup ? 1 : 0, rdma_lookups);
+        EXPECT_EQ(c.expect_urma_lookup ? 1 : 0, urma_lookups);
+        auto block = pooled._front_ref().block;
+        auto ext = block->ext();
+        ASSERT_NE(nullptr, ext);
+        EXPECT_EQ(c.expect_rdma_lookup, (block->flags & butil::IOBUF_BLOCK_FLAGS_LKEY) != 0);
+        EXPECT_EQ(c.expect_rdma_lookup, (block->flags & butil::IOBUF_BLOCK_FLAGS_RDMA_POOL) != 0);
+        EXPECT_EQ(0, block->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
+        EXPECT_EQ(c.expect_rdma_lookup ? 71u : 0u, ext->rdma.lkey);
+        EXPECT_EQ(0u, ext->rdma.rkey);
+        EXPECT_EQ(c.expect_urma_lookup ? &pool_data : nullptr, ext->urma_segment);
+        EXPECT_EQ(c.meta, pooled.get_first_data_meta());
+    }
+}
+
+#if GTEST_HAS_DEATH_TEST
+TEST_F(IOBufTest, incompatible_block_abi_on_last_release) {
+    char data = 'a';
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append_user_data(&data, 1, [](void*) {}));
+    EXPECT_DEATH({
+        buf._front_ref().block->abi_check = 0;
+        buf.clear();
+    }, "ABI-incompatible");
+}
+#endif
+
 TEST_F(IOBufTest, share_tls_block) {
     butil::iobuf::remove_tls_block_chain();
     butil::IOBuf::Block* b = butil::iobuf::acquire_tls_block();
@@ -1785,6 +2064,8 @@ TEST_F(IOBufTest, share_tls_block) {
     butil::iobuf::release_tls_block_chain(b);
     ASSERT_EQ(b, butil::iobuf::share_tls_block());
     // After releasing b, now tls block is b(not full) -> b2(full) -> nullptr
+    ASSERT_EQ(b2, b->portal_next());
+    EXPECT_EQ(nullptr, b->ext());
     for (size_t i = 0; i < butil::iobuf::block_cap(b); i++) {
         buf.push_back('x');
     }
@@ -1793,6 +2074,50 @@ TEST_F(IOBufTest, share_tls_block) {
     ASSERT_EQ(0u, butil::iobuf::block_size(head_block));
     ASSERT_NE(b, head_block);
     ASSERT_NE(b2, head_block);
+}
+
+TEST_F(IOBufTest, shared_pool_block_keeps_keys_and_portal_link) {
+    butil::iobuf::remove_tls_block_chain();
+    auto rdma_probe = butil::iobuf::get_rdma_pool_keys.exchange(
+        [](const void*, size_t, butil::IOBuf::MemoryRegistration::Rdma* keys) -> uint16_t {
+            *keys = {0, 0};
+            return butil::IOBUF_BLOCK_FLAGS_LKEY | butil::IOBUF_BLOCK_FLAGS_RKEY;
+        }, butil::memory_order_acq_rel);
+    auto urma_probe = butil::iobuf::get_urma_pool_segment.exchange(
+        [](void* data) { return data; }, butil::memory_order_acq_rel);
+    BRPC_SCOPE_EXIT {
+        butil::iobuf::remove_tls_block_chain();
+        butil::iobuf::get_rdma_pool_keys.store(rdma_probe, butil::memory_order_release);
+        butil::iobuf::get_urma_pool_segment.store(urma_probe, butil::memory_order_release);
+    };
+
+    butil::IOBuf buf;
+    ASSERT_EQ(0, buf.append("a"));
+    auto first = butil::iobuf::acquire_tls_block();
+    ASSERT_EQ(first, buf._front_ref().block);
+    // The slice can still read the first block while its TLS link changes.
+    butil::IOBuf slice(buf);
+    ASSERT_EQ(0, buf.append("b"));
+    auto second = buf._back_ref().block;
+    butil::iobuf::release_tls_block_chain(first);
+    ASSERT_NE(first, second);
+    ASSERT_NE(nullptr, first->ext());
+    ASSERT_NE(nullptr, second->ext());
+    EXPECT_EQ(first->link_or_ext, first->ext());
+    EXPECT_NE(first->ext(), second->ext());
+    if (butil::iobuf::max_blocks_per_thread() > 0) {
+        ASSERT_EQ(first, butil::iobuf::share_tls_block());
+        EXPECT_EQ(second, first->portal_next());
+    }
+    auto ext = slice._front_ref().block->ext();
+    EXPECT_NE(0, first->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
+    EXPECT_EQ(0u, ext->rdma.lkey);
+    butil::StringPiece bytes;
+    uint32_t rkey = 1;
+    EXPECT_TRUE(slice.backing_block_with_rkey(0, &bytes, &rkey));
+    EXPECT_EQ(0u, rkey);
+    EXPECT_EQ(first->data, ext->urma_segment);
+    EXPECT_EQ("a", slice.to_string());
 }
 
 TEST_F(IOBufTest, acquire_tls_block) {
@@ -1926,6 +2251,29 @@ TEST_F(IOBufTest, reserve_aligned) {
     }
 }
 
+TEST_F(IOBufTest, block_header_preserves_payload_capacity) {
+    uint32_t header_size = sizeof(butil::IOBuf::Block);
+    if (sizeof(void*) == 8) {
+        EXPECT_EQ(32u, header_size);
+        EXPECT_EQ(24u, offsetof(butil::IOBuf::Block, data));
+        auto block = butil::iobuf::create_block(8192);
+        ASSERT_NE(nullptr, block);
+        EXPECT_EQ(8160u, block->cap);
+        EXPECT_EQ(nullptr, block->ext());
+        block->dec_ref();
+    }
+    EXPECT_EQ(nullptr, butil::iobuf::create_block(header_size));
+    EXPECT_EQ(EINVAL, errno);
+    auto block = butil::iobuf::create_block(header_size + 1);
+    ASSERT_NE(nullptr, block);
+    EXPECT_EQ(1u, block->cap);
+    block->dec_ref();
+
+    butil::SingleIOBuf single;
+    EXPECT_EQ(nullptr, single.allocate(UINT32_MAX - header_size + 1));
+    EXPECT_EQ(EOVERFLOW, errno);
+}
+
 TEST_F(IOBufTest, single_iobuf) {
     butil::IOBuf buf1;
     // It will be freed by IOBuf.
@@ -2039,6 +2387,10 @@ TEST_F(IOBufTest, single_iobuf_assign_stateful_user_data) {
 
     butil::IOBuf shared;
     buf.append_to(&shared);
+    auto ext = buf.get_cur_ref().block->ext();
+    ASSERT_NE(nullptr, ext);
+    EXPECT_EQ(ext, shared._front_ref().block->ext());
+    EXPECT_EQ(0u, shared.get_first_data_meta());
     buf.reset();
     EXPECT_EQ("user data", shared.to_string());
     EXPECT_EQ(0, calls);

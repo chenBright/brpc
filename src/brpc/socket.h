@@ -209,18 +209,21 @@ public:
     }
 
     void set(T* ptr) {
-        // Clear the low 48 bits and then
-        // store the pointer in the low 48 bits.
-        _data = (_data & EXTRA_MASK) |
-                ((uint64_t)(uintptr_t)ptr & POINTER_MASK);
+        set_value(reinterpret_cast<uintptr_t>(ptr));
     }
+
+    // Access the pointer bits as an integer when the caller stores a tag.
+    void set_value(uint64_t value) {
+        _data = (_data & EXTRA_MASK) | (value & POINTER_MASK);
+    }
+    uint64_t value() const { return _data & POINTER_MASK; }
 
     void reset() {
         // Clear the low 48 bits.
         _data &= EXTRA_MASK;
     }
 
-    T* get() const { return (T*)(_data & POINTER_MASK); }
+    T* get() const { return reinterpret_cast<T*>(static_cast<uintptr_t>(value())); }
 
     void set_extra(uint16_t extra) {
         // Clear the high 16 bits and then
@@ -445,6 +448,15 @@ public:
         // Default: false
         bool shutdown_write;
 
+        // Length of the trailing attachment in a packed PRPC or FRPC message.
+        // The RDMA transport may publish this suffix for READ.
+        uint32_t attachment_size{0};
+
+        void set_attachment_size(size_t size) {
+            // RpcMeta represents the attachment length as an int32.
+            attachment_size = size <= INT32_MAX ? static_cast<uint32_t>(size) : 0;
+        }
+
         WriteOptions()
             : id_wait(INVALID_BTHREAD_ID)
             , notify_on_success(false)
@@ -611,8 +623,8 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) { _preferred_index.store(index, butil::memory_order_relaxed); }
+    int preferred_index() const { return _preferred_index.load(butil::memory_order_relaxed); }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -896,6 +908,10 @@ private:
     SharedPart* GetOrNewSharedPartSlower();
 
     void CheckEOFInternal();
+    // Coalesce a synthetic wake with fd events. Background dispatch keeps an
+    // idle socket's handler off the thread notifying it.
+    static int StartInputEvent(SocketId id, uint32_t events,
+                               const bthread_attr_t& attr, bool background);
 
     // _error_code is set after a socket becomes failed, during the time
     // gap, _error_code is 0. The race condition is by-design and acceptable.
@@ -972,7 +988,7 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()

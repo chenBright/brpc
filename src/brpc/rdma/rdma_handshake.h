@@ -63,6 +63,11 @@ struct ParsedHello {
     //   - on the client side: the server's negotiated MTU
     //     (= min(local_active_mtu, client_mtu)).
     butil::optional<uint32_t> path_mtu;
+    // Nonzero only for a complete, supported private-RQ READ capability.
+    uint32_t read_depth{0};
+    uint32_t read_min_size{0};
+    uint32_t read_max_size{0};
+    uint32_t max_read_segments{0};
 };
 
 // Result of reading/parsing a peer's hello (see ReceiveAndParseRemoteHello).

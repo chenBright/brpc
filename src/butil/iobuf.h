@@ -25,6 +25,7 @@
 #include <sys/uio.h>                             // iovec
 #include <stdint.h>                              // uint32_t, int64_t
 #include <functional>
+#include <utility>
 #include <istream>                               // std::istream
 #include <streambuf>                             // std::streambuf
 #include <string>                                // std::string
@@ -66,6 +67,7 @@ void SetDefaultBlockSize(size_t block_size);
 // IOBuf is [NOT thread-safe]. Modifying a same IOBuf from different threads
 // simultaneously is unsafe and likely to crash.
 class IOBuf {
+friend class IOBufAppender;
 friend class IOBufAsZeroCopyInputStream;
 friend class IOBufAsZeroCopyOutputStream;
 friend class IOBufBytesIterator;
@@ -74,13 +76,26 @@ friend class SingleIOBuf;
 
 public:
     static const size_t INITIAL_CAP = 32; // must be power of 2
+    static constexpr uint32_t MAX_USER_DATA_SIZE = UINT32_MAX - 100;
 
     struct Block;
+
+    struct MemoryRegistration {
+        // Keys for one MR in bRPC's RDMA protection domain. Either key may be zero.
+        struct Rdma {
+            uint32_t lkey;
+            uint32_t rkey;
+        } rdma;
+        void* urma_segment;
+    };
+
+    enum class RdmaAccess { LOCAL_ONLY, REMOTE_READ };
 
     // can't directly use `struct iovec' here because we also need to access the
     // reference counter(nshared) in Block*
     struct BlockRef {
-        // NOTICE: first bit of `offset' is shared with BigView::start
+        // SmallView's first offset shares storage with BigView::magic.
+        // UINT32_MAX is reserved for the BigView marker.
         uint32_t offset;
         uint32_t length;
         Block* block;
@@ -258,7 +273,24 @@ public:
 
     // Append the user-data to back side WITHOUT copying.
     // The meta is associated with this piece of user-data.
+    // A zero size releases data immediately and returns 0.
     int append_user_data_with_meta(void* data, size_t size, std::function<void(void*)> deleter, uint64_t meta);
+
+    // Append a buffer registered in bRPC's RDMA protection domain.
+    // REMOTE_READ supplies both keys. LOCAL_ONLY supplies just the lkey.
+    // Either key may be zero. The last reference calls deleter(data).
+    // On failure the buffer stays with the caller.
+    // A zero size releases data immediately and returns 0.
+    int append_user_data_with_rdma_keys(void* data, size_t size,
+                                        std::function<void(void*)> deleter,
+                                        MemoryRegistration::Rdma rdma,
+                                        RdmaAccess access);
+    int append_user_data_with_rdma_keys(void* data, size_t size,
+                                        std::function<void(void*)> deleter,
+                                        MemoryRegistration::Rdma rdma) {
+        return append_user_data_with_rdma_keys(data, size, std::move(deleter), rdma,
+                                               RdmaAccess::REMOTE_READ);
+    }
 
     // Get the data meta of the first byte in this IOBuf.
     // The meta is specified with append_user_data_with_meta before.
@@ -370,6 +402,9 @@ public:
     // Get #i backing_block, an empty StringPiece is returned if no such block
     StringPiece backing_block(size_t i) const;
 
+    // Return block i's bytes and remote key if it was registered for RDMA READ.
+    bool backing_block_with_rkey(size_t i, StringPiece* bytes, uint32_t* rkey) const;
+
     // Make a movable version of self
     Movable movable() { return Movable(*this); }
 
@@ -428,7 +463,9 @@ protected:
     // If i is out-of-range, nullptr is returned.
     const BlockRef* _pref_at(size_t i) const;
 
-private:    
+private:
+    int _append_user_block(Block* block);
+
     union {
         BigView _bv;
         SmallView _sv;
@@ -593,6 +630,7 @@ private:
 // passing a positive `block_size' argument to avoid this problem.
 class IOBufAsZeroCopyOutputStream
     : public google::protobuf::io::ZeroCopyOutputStream {
+friend class IOBufAppender;
 public:
     explicit IOBufAsZeroCopyOutputStream(IOBuf*);
     IOBufAsZeroCopyOutputStream(IOBuf*, uint32_t block_size);
@@ -847,8 +885,25 @@ public:
 // Create IOBuf by appending data *faster*
 class IOBufAppender {
 public:
+    // On success, transfer one fresh, writable block of exactly size bytes to
+    // the empty IOBuf and return its data address. Return nullptr on a miss.
+    using BlockAllocator = std::function<void*(size_t size, IOBuf* block)>;
+    struct Options {
+        // Payload bytes per new block. Zero selects the usual IOBuf payload size.
+        // Larger requests are capped at IOBuf::MAX_USER_DATA_SIZE.
+        size_t block_size{0};
+        // A miss switches subsequent writes on this appender to ordinary TLS blocks.
+        BlockAllocator block_allocator;
+    };
+
     IOBufAppender();
-    
+    explicit IOBufAppender(Options options);
+    DISALLOW_COPY_AND_ASSIGN(IOBufAppender);
+    // Transfer buffered bytes and any unused space in the current block.
+    // The source can be used again as an empty default appender.
+    IOBufAppender(IOBufAppender&& other) noexcept;
+    IOBufAppender& operator=(IOBufAppender&& other) noexcept;
+
     // Append `n' bytes starting from `data' to back side of the internal buffer
     // Costs 2/3 time of IOBuf.append for short data/strings on Intel(R) Xeon(R)
     // CPU E5-2620 @ 2.00GHz. Longer data/strings make differences smaller.
@@ -867,17 +922,15 @@ public:
     // Returns 0 on success, -1 otherwise.
     int push_back(char c);
     
-    IOBuf& buf() {
-        shrink();
-        return _buf;
-    }
-    void move_to(IOBuf& target) {
-        target = IOBuf::Movable(buf());
-    }
+    // Access or modify the returned buffer before writing to the appender again.
+    IOBuf& buf();
+    void move_to(IOBuf& target);
     
 private:
+    void swap(IOBufAppender& other) noexcept;
     void shrink();
     int add_block();
+    int add_sized_block();
 
     void* _data;
     // Saving _data_end instead of _size avoid modifying _data and _size
@@ -885,6 +938,7 @@ private:
     void* _data_end;
     IOBuf _buf;
     IOBufAsZeroCopyOutputStream _zc_stream;
+    Options _options;
 };
 
 // Iterate bytes of a IOBuf.

@@ -33,6 +33,7 @@ bool RpcRetryPolicy::DoRetry(const Controller* controller) const {
             || ELOGOFF == error_code
             || ETIMEDOUT == error_code // This is not timeout of RPC.
             || ELIMIT == error_code
+            || ERDMAREADALLOC == error_code
             || ENOENT == error_code
             || EPIPE == error_code
             || ECONNREFUSED == error_code

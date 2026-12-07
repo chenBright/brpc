@@ -22,7 +22,8 @@
 #include "butil/iobuf.h"                    // butil::IOPortal
 #include "butil/logging.h"                   // DCHECK
 #include "butil/macros.h"                   // DISALLOW_COPY_AND_ASSIGN
-#include "brpc/parse_result.h"        // ParseResult
+#include "brpc/destroyable.h"               // DestroyingPtr
+#include "brpc/parse_result.h"              // ParseResult
 
 namespace brpc {
 
@@ -44,7 +45,7 @@ public:
 
     InputMessengerProcessor()
         : _socket(nullptr), _stream_type(STREAM_NONE)
-        , _last_msg_size(0), _avg_msg_size(0) {}
+        , _consumed_msg_bytes(0), _avg_msg_size(0) {}
 
     DISALLOW_COPY_AND_ASSIGN(InputMessengerProcessor);
 
@@ -63,6 +64,36 @@ public:
                           uint64_t base_realtime,
                           InputMessageClosure& last_msg);
 
+    // One read or CQ batch shares timestamps, deferred messages and the final flush.
+    class MessageBatch {
+    public:
+        MessageBatch(Socket* socket, uint64_t received_us, uint64_t base_realtime,
+                     InputMessageClosure& last_msg);
+        ~MessageBatch();
+        DISALLOW_COPY_AND_ASSIGN(MessageBatch);
+        void RecordInput(size_t bytes);
+        // Call even on a parse error to dispatch the last successfully parsed
+        // message. A transport can run the user callback on this thread.
+        void DispatchLastMessage();
+    private:
+        friend class InputMessengerProcessor;
+        Socket* socket;
+        InputMessenger* messenger;
+        uint64_t received_us;
+        uint64_t base_realtime;
+        InputMessageClosure& last_msg;
+        int num_bthread_created{0};
+    };
+
+    bool AtMessageBoundary() const { return _read_buf.empty() && !_parser_has_partial_message; }
+    // Client responses with distinct wire signatures can share one Socket.
+    static bool IsSharedResponseProtocol(int index);
+    int ProcessBufferedMessages(bool read_eof, MessageBatch& batch);
+    // Account for the parsed message, associate its socket and authenticate it.
+    // The caller schedules msg on success. An empty msg has no processing step.
+    int PrepareMessage(DestroyingPtr<InputMessageBase>& msg, size_t index, size_t size,
+                       MessageBatch& batch);
+
     // Data read from the stream but not cut off yet. Only the bthread
     // draining this particular stream may touch it.
     butil::IOPortal& read_buf() { return _read_buf; }
@@ -78,7 +109,7 @@ public:
     void Reset();
 
     // Reset the message-size statistics only, keeping buffered data.
-    void ResetMsgSizeStats() { _last_msg_size = 0; _avg_msg_size = 0; }
+    void ResetMsgSizeStats() { _consumed_msg_bytes = 0; _avg_msg_size = 0; }
 
 private:
 
@@ -111,10 +142,13 @@ private:
     // Which of that Socket's streams this is, never STREAM_NONE once Init()ed.
     StreamType _stream_type;
 
+    // A parser consumed a prefix and still needs input to finish the message,
+    // including the body of a progressively delivered HTTP message.
+    bool _parser_has_partial_message{false};
     butil::IOPortal _read_buf;
 
-    // Size of current incomplete message, set to 0 on complete.
-    uint32_t _last_msg_size;
+    // Bytes already consumed from this message, used to update _avg_msg_size.
+    size_t _consumed_msg_bytes;
     // Average message size of last #MSG_SIZE_WINDOW messages (roughly)
     uint32_t _avg_msg_size;
 };

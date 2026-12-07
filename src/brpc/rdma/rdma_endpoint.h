@@ -38,6 +38,8 @@ class Socket;
 namespace rdma {
 
 DECLARE_bool(rdma_use_polling);
+DECLARE_bool(rdma_enable_read);
+DECLARE_uint32(rdma_read_min_size);
 DECLARE_int32(rdma_poller_num);
 DECLARE_bool(rdma_disable_bthread);
 
@@ -50,6 +52,7 @@ enum class RemoteHelloResult;
 class RdmaHello;
 class RdmaEndpoint;
 class SrqConnection;
+struct ReadInputBatch;
 
 namespace v2_wire {
 RemoteHelloResult ReadBodyAndNegotiate(RdmaEndpoint* ep, ParsedHello* remote);
@@ -57,7 +60,7 @@ int DrainBytes(RdmaEndpoint* ep, size_t n);
 }  // namespace v2_wire
 
 namespace v3_wire {
-void FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg);
+int FillLocalRdmaHello(const RdmaEndpoint* ep, RdmaHello* msg);
 int  ReadAndParseV3Hello(RdmaEndpoint* ep, RdmaHello* out);
 int  WriteV3Hello(RdmaEndpoint* ep, const RdmaHello& msg);
 }  // namespace v3_wire
@@ -81,7 +84,7 @@ friend class RdmaHandshakeClientV3;
 friend class RdmaHandshakeServerV3;
 friend RemoteHelloResult v2_wire::ReadBodyAndNegotiate(RdmaEndpoint*, ParsedHello*);
 friend int v2_wire::DrainBytes(RdmaEndpoint*, size_t);
-friend void v3_wire::FillLocalRdmaHello(const RdmaEndpoint*, RdmaHello*);
+friend int v3_wire::FillLocalRdmaHello(const RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::ReadAndParseV3Hello(RdmaEndpoint*, RdmaHello*);
 friend int v3_wire::WriteV3Hello(RdmaEndpoint*, const RdmaHello&);
 public:
@@ -104,6 +107,8 @@ public:
     // Return bytes cut if success, -1 if failed and errno set
     ssize_t CutFromIOBufList(butil::IOBuf** data, size_t ndata);
 
+    int SetupWrite(size_t attachment_size, butil::IOBuf* data);
+
     // Whether the endpoint can send more data
     bool IsWritable() const;
 
@@ -116,6 +121,8 @@ public:
     // Caller retains the owning Socket and serializes receive delivery.
     int Deliver(RdmaConnection* source, butil::IOBuf* data, ssize_t bytes,
                 InputMessageClosure& last_msg);
+    int Deliver(RdmaConnection* source, ReadInputBatch* batch,
+                InputMessageClosure* last_msg);
 
     // Callback when there is new epollin event on TCP fd.
     static void OnNewDataFromTcp(Socket* m);

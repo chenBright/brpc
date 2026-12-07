@@ -20,6 +20,7 @@ def generate_unittests(
         copts,
         linkopts = [],
         data = [],
+        per_test_srcs = {},
         per_test_tags = {},
         per_test_size = {}):
     tests = []
@@ -35,7 +36,7 @@ def generate_unittests(
             kwargs["size"] = size
         native.cc_test(
             name = ut_name,
-            srcs = [s],
+            srcs = [s] + per_test_srcs.get(s, []),
             copts = copts,
             deps = deps,
             linkopts = linkopts,

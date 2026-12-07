@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include "butil/atomicops.h"
 #include "butil/endpoint.h"
+#include "butil/fd_guard.h"
 #include "butil/files/temp_file.h"
 #include "butil/iobuf.h"
 #include "butil/time.h"
@@ -36,14 +37,17 @@
 #include "brpc/server.h"
 #include "brpc/socket.h"
 #include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma_transport.h"
 #include "echo.pb.h"
 
 namespace brpc {
+namespace rdma { class RdmaHello; }
 namespace rdma_test {
 
-static std::string g_ip = "127.0.0.1";
-static butil::EndPoint g_ep;
+constexpr int RDMA_TEST_PORT = 8713;
+extern const std::string g_ip;
+extern butil::EndPoint g_ep;
 
 // Number of Echo requests the server has actually served. The churn tests below
 // cut the connection while requests are in flight, and from the client side
@@ -51,7 +55,7 @@ static butil::EndPoint g_ep;
 // answered it and the reply died with the connection" -- both just look like a
 // failed RPC. Only this counter tells the two apart, and it is the server having
 // real work in flight that makes the race those tests hunt reachable at all.
-static butil::atomic<int> g_echo_served(0);
+extern butil::atomic<int> g_echo_served;
 
 // The server side runs in its own threads, so the only thing a test can rely on
 // is that an expected transition happens *eventually*. Polling with a generous
@@ -61,8 +65,7 @@ static const int64_t WAIT_TIMEOUT_US = 5000000;
 static const int64_t WAIT_INTERVAL_US = 1000;
 
 // Returns true if `pred` turned true before the timeout expired.
-static bool WaitUntil(const std::function<bool()>& pred,
-                      int64_t timeout_us = WAIT_TIMEOUT_US) {
+inline bool WaitUntil(const std::function<bool()>& pred, int64_t timeout_us) {
     const int64_t deadline = butil::gettimeofday_us() + timeout_us;
     while (!pred()) {
         if (butil::gettimeofday_us() >= deadline) {
@@ -72,6 +75,24 @@ static bool WaitUntil(const std::function<bool()>& pred,
     }
     return true;
 }
+
+inline bool WaitUntil(const std::function<bool()>& pred) {
+    return WaitUntil(pred, WAIT_TIMEOUT_US);
+}
+
+bool WriteAll(int fd, const void* buf, size_t len);
+bool ReadAll(int fd, size_t len, void* buf);
+int AcceptPeer(int listener);
+bool ExpectSrqOnFirstHello();
+void ReadHello(int fd, int version, bool expect_srq);
+void ConnectToServer(butil::fd_guard* sockfd);
+std::string MakeV3Packet(const rdma::RdmaHello& msg);
+rdma::RdmaHello MakeValidV3Hello();
+rdma::RdmaEndpoint::State WaitForRdmaState(
+        RdmaTransport* transport, rdma::RdmaEndpoint::State expected);
+
+#define ASSERT_RDMA_STATE(expected, transport) \
+    ASSERT_EQ(expected, ::brpc::rdma_test::WaitForRdmaState(transport, expected))
 
 class MyEchoService : public ::test::EchoService {
     void Echo(google::protobuf::RpcController* cntl_base,
@@ -106,7 +127,8 @@ class MyEchoService : public ::test::EchoService {
 
 class RdmaTest : public ::testing::Test {
 protected:
-    explicit RdmaTest(int port = 8713) {
+    RdmaTest() : RdmaTest(RDMA_TEST_PORT) {}
+    explicit RdmaTest(int port) {
         butil::ip_t ip;
         EXPECT_EQ(0, butil::str2ip(g_ip.c_str(), &ip));
         butil::EndPoint ep(ip, port);
@@ -125,7 +147,8 @@ protected:
     }
 
 protected:
-    void StartServer(bool use_rdma = true) {
+    void StartServer() { StartServer(true); }
+    void StartServer(bool use_rdma) {
         ServerOptions options;
         options.enabled_protocols = "baidu_std";
         options.socket_mode = use_rdma ? SOCKET_MODE_RDMA : SOCKET_MODE_TCP;
@@ -202,20 +225,20 @@ protected:
 
 // Shorthand for the RDMA transport behind a Socket, which every endpoint state
 // check below has to go through.
-static RdmaTransport* RdmaTransportOf(Socket* s) {
+inline RdmaTransport* RdmaTransportOf(Socket* s) {
     return static_cast<RdmaTransport*>(s->_transport.get());
 }
 
-static RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {
+inline RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {
     return RdmaTransportOf(s.get());
 }
 
 // Returns the number of RPCs that succeeded. A test that severs the connection
 // cannot predict which ones make it, but the ones that do must still be right,
 // so failures are tolerated here and the caller decides how many it demands.
-static int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
-                        const std::function<void(Controller&)>& disturb = nullptr,
-                        int disturb_at = 0) {
+inline int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
+                        const std::function<void(Controller&)>& disturb,
+                        int disturb_at) {
     std::vector<Controller> cntl(rpc_num);
     std::vector<::test::EchoRequest> req(rpc_num);
     std::vector<::test::EchoResponse> res(rpc_num);
@@ -249,6 +272,10 @@ static int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
         EXPECT_TRUE(attach[i].equals(cntl[i].response_attachment())) << "rpc[" << i << "]";
     }
     return succeeded;
+}
+
+inline int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size) {
+    return SendEchoRpcs(channel, rpc_num, attach_size, nullptr, 0);
 }
 
 }  // namespace rdma_test

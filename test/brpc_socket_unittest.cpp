@@ -40,6 +40,7 @@
 #include "bthread/unstable.h"
 #include "bthread/task_control.h"
 #include "brpc/socket.h"
+#include "brpc/tcp_transport.h"
 #include "brpc/describable.h"
 #include "brpc/errno.pb.h"
 #include "brpc/acceptor.h"
@@ -398,6 +399,116 @@ public:
     int completed = 0;
     int error = 0;
 };
+
+TEST_F(SocketTest, framing_failure_returns_errno_and_releases_queued_writes) {
+    enum Path { DIRECT, DIRECT_WITH_ID, DIRECT_MESSAGE_WITH_ID,
+                FOREGROUND_QUEUE, BACKGROUND_QUEUE, BLOCKED_HEAD };
+    for (auto path : {DIRECT, DIRECT_WITH_ID, DIRECT_MESSAGE_WITH_ID,
+                      FOREGROUND_QUEUE, BACKGROUND_QUEUE, BLOCKED_HEAD}) {
+        SCOPED_TRACE(path);
+        bool queued_writes = path == FOREGROUND_QUEUE ||
+                            path == BACKGROUND_QUEUE || path == BLOCKED_HEAD;
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard peer(fds[0]);
+        brpc::SocketOptions options;
+        options.fd = fds[1];
+        brpc::SocketId id;
+        ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+        brpc::SocketUniquePtr socket;
+        ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+        BRPC_SCOPE_EXIT { socket->SetFailed(); };
+        class TestTransport : public brpc::TcpTransport {
+        public:
+            int SetupWrite(size_t, butil::IOBuf* data) override {
+                if (data->equals("rejected")) {
+                    return EPROTO;
+                }
+                if (data->equals("pending")) {
+                    enqueue();
+                }
+                return 0;
+            }
+            std::function<void()> enqueue;
+        };
+        auto transport = new TestTransport;
+        transport->Init(socket.get(), options);
+        socket->_transport.reset(transport);
+        butil::IOBuf sent;
+        sent.append("ok");
+        ASSERT_EQ(0, socket->Write(&sent));
+
+        brpc::Socket::WriteOptions head_options;
+        WaitData head_result;
+        WaitData results[2];
+        brpc::Socket::WriteOptions queued[2];
+        if (path == BLOCKED_HEAD) {
+            // Keep the pending head unwritten while the writer sets up the
+            // queued malformed frame. No peer reads from the socketpair.
+            char padding[4096] = {};
+            while (send(socket->fd(), padding, sizeof(padding), MSG_DONTWAIT) > 0) {}
+            ASSERT_EQ(EAGAIN, errno);
+        }
+        if (path != DIRECT) {
+            ASSERT_EQ(0, bthread_id_create2(&head_options.id_wait, &head_result, OnWaitIdReset));
+        }
+        if (queued_writes) {
+            head_options.notify_on_success = true;
+            for (int i = 0; i < 2; ++i) {
+                ASSERT_EQ(0, bthread_id_create2(&queued[i].id_wait, &results[i], OnWaitIdReset));
+                queued[i].notify_on_success = true;
+            }
+            // Enqueue synchronously while the head is still in SetupWrite,
+            // so neither queued write can acquire the writer role.
+            transport->enqueue = [&] {
+                butil::IOBuf rejected;
+                rejected.append("rejected");
+                EXPECT_EQ(0, socket->Write(&rejected, &queued[0]));
+                butil::IOBuf tail;
+                tail.append("unprepared");
+                EXPECT_EQ(0, socket->Write(&tail, &queued[1]));
+            };
+        }
+        head_options.write_in_background = path == BACKGROUND_QUEUE || path == BLOCKED_HEAD;
+        butil::IOBuf head;
+        int rc;
+        if (path == DIRECT_MESSAGE_WITH_ID) {
+            brpc::SocketMessagePtr<MyMessage> message(new MyMessage("rejected", 8));
+            rc = socket->Write(message, &head_options);
+        } else {
+            head.append(queued_writes ? "pending" : "rejected");
+            rc = socket->Write(&head, &head_options);
+        }
+        int error = errno;
+        bool head_written = path == FOREGROUND_QUEUE || path == BACKGROUND_QUEUE;
+        if (path == DIRECT) {
+            EXPECT_EQ(-1, rc);
+            EXPECT_EQ(EPROTO, error);
+        } else {
+            EXPECT_EQ(0, rc);
+            if (queued_writes) {
+                ASSERT_EQ(0, bthread_id_join(head_options.id_wait));
+            }
+            EXPECT_EQ(head_options.id_wait.value, head_result.id.value);
+            EXPECT_EQ(head_written ? 0 : EPROTO, head_result.error_code);
+        }
+        if (queued_writes) {
+            for (int i = 0; i < 2; ++i) {
+                ASSERT_EQ(0, bthread_id_join(queued[i].id_wait));
+                EXPECT_EQ(EPROTO, results[i].error_code);
+            }
+        }
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+        EXPECT_EQ(nullptr, socket->_write_head.load(butil::memory_order_acquire));
+        EXPECT_EQ(0, socket->_unwritten_bytes.load(butil::memory_order_relaxed));
+        socket->UpdateStatsEverySecond(butil::gettimeofday_ms());
+        brpc::SocketStat stats;
+        socket->GetStat(&stats);
+        EXPECT_EQ(head_written ? 2u : 1u, stats.out_num_messages_m);
+        EXPECT_EQ(head_written ? 9u : 2u, stats.out_size_m);
+    }
+}
 
 TEST_F(SocketTest, failed_socket_before_handshake_releases_queued_writes) {
     std::vector<brpc::SocketMode> modes;
@@ -2594,14 +2705,7 @@ void* ShutdownWriter(void* void_arg) {
         wopt.shutdown_write = true;
         butil::IOBuf src;
         src.push_back('a');
-        if (sock->Write(&src, &wopt) != 0) {
-            if (errno == brpc::EOVERCROWDED) {
-                // The buf is full, sleep a while and retry.
-                bthread_usleep(1000);
-                --c;
-                continue;
-            }
-        }
+        EXPECT_EQ(0, sock->Write(&src, &wopt));
     }
     return nullptr;
 }
@@ -2654,6 +2758,12 @@ void TestShutdownWrite() {
     if (wait_result == 0) {
         EXPECT_TRUE(s->IsWriteShutdown());
         EXPECT_FALSE(s->Failed());
+        butil::IOBuf rejected;
+        rejected.push_back('a');
+        int rc = s->Write(&rejected);
+        int error = errno;
+        EXPECT_EQ(-1, rc);
+        EXPECT_EQ(brpc::ESHUTDOWNWRITE, error);
         EXPECT_EQ(0, s->SetFailed());
     } else {
         s->SetFailed();
@@ -2800,4 +2910,13 @@ TEST_F(SocketTest, packed_ptr) {
     ptr.reset_ptr_and_extra();
     ASSERT_EQ(nullptr, ptr.get());
     ASSERT_EQ(0, ptr.extra());
+
+    uint64_t tagged_size = (uint64_t{INT32_MAX} << 2) | 3;
+    ptr.set_extra(0xc005);
+    ptr.set_value(tagged_size);
+    ASSERT_EQ(tagged_size, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
+    ptr.reset();
+    ASSERT_EQ(0u, ptr.value());
+    ASSERT_EQ(0xc005, ptr.extra());
 }

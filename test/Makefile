@@ -189,6 +189,11 @@ TEST_BRPC_SOURCES := $(filter-out brpc_flatbuffers_unittest.cpp brpc_flatbuffers
 endif
 TEST_BRPC_OBJS = $(addsuffix .o, $(basename $(TEST_BRPC_SOURCES))) 
 
+RDMA_TEST_OBJS = rdma_test_helper.o rdma_handshake_unittest.o \
+                 rdma_handshake_negotiation_unittest.o rdma_rpc_unittest.o \
+                 rdma_read_verbs_unittest.o rdma_read_flow_control_unittest.o
+RDMA_READ_TEST_OBJS = rdma_read_delivery_unittest.o rdma_read_session_unittest.o
+
 TEST_PROTO_SOURCES = $(wildcard *.proto)
 TEST_PROTO_OBJS = $(TEST_PROTO_SOURCES:.proto=.pb.o)
 
@@ -202,7 +207,7 @@ all: $(TEST_BINS)
 clean:clean_bins
 	@echo "> Cleaning"
 	rm -rf $(TEST_BUTIL_OBJS) $(TEST_BVAR_OBJS) $(TEST_BTHREAD_OBJS) $(TEST_BRPC_OBJS) $(TEST_PROTO_OBJS) $(TEST_PROTO_SOURCES:.proto=.pb.h) $(TEST_PROTO_SOURCES:.proto=.pb.cc) flatbuffers_message_generated.h $(FLATBUFFERS_TEST_GEN_DIR)
-	rm -f brpc_flatbuffers_rdma_unittest.o
+	rm -f brpc_flatbuffers_rdma_unittest.o $(RDMA_TEST_OBJS) $(RDMA_READ_TEST_OBJS)
 	$(MAKE) -C.. clean_debug
 
 .PHONY:clean_bins
@@ -288,6 +293,17 @@ ifeq ($(SYSTEM),Linux)
 else ifeq ($(SYSTEM),Darwin)
 	$(CXX) -o $@ $(LIBPATHS) $(SOPATHS) $^ $(STATIC_LINKINGS) $(DYNAMIC_LINKINGS)
 endif
+
+brpc_rdma_unittest: $(RDMA_TEST_OBJS)
+brpc_rdma_read_unittest: $(RDMA_READ_TEST_OBJS)
+brpc_srq_unittest: rdma_test_helper.o
+
+$(RDMA_TEST_OBJS) rdma_read_delivery_unittest.o brpc_rdma_unittest.o \
+brpc_rdma_read_unittest.o brpc_srq_unittest.o: echo.pb.h
+$(RDMA_TEST_OBJS) brpc_rdma_unittest.o brpc_srq_unittest.o: rdma_test_helper.h
+rdma_read_verbs_unittest.o rdma_read_flow_control_unittest.o: rdma_read_verbs_test.h rdma_read_test_helper.h
+brpc_rdma_unittest.o brpc_rdma_read_unittest.o brpc_srq_unittest.o rdma_rpc_unittest.o \
+rdma_read_session_unittest.o brpc_flatbuffers_rdma_unittest.o: rdma_read_test_helper.h
 
 brpc_%_unittest:$(TEST_PROTO_OBJS) brpc_%_unittest.o | libbrpc.dbg.$(SOEXT)
 	@echo "> Linking $@"

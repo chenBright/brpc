@@ -365,6 +365,18 @@ foreach(BRPC_UT ${BRPC_UNITTESTS})
     add_test(NAME ${BRPC_UT_WE} COMMAND ${BRPC_UT_WE})
 endforeach()
 
+target_sources(brpc_rdma_unittest PRIVATE
+    rdma_test_helper.cpp
+    rdma_handshake_unittest.cpp
+    rdma_handshake_negotiation_unittest.cpp
+    rdma_rpc_unittest.cpp
+    rdma_read_verbs_unittest.cpp
+    rdma_read_flow_control_unittest.cpp)
+target_sources(brpc_rdma_read_unittest PRIVATE
+    rdma_read_delivery_unittest.cpp
+    rdma_read_session_unittest.cpp)
+target_sources(brpc_srq_unittest PRIVATE rdma_test_helper.cpp)
+
 # This test includes collector.cpp and rpc_dump.cpp to control initialization
 # order. A static archive supplies the other objects without duplicate flags.
 add_executable(brpc_collector_premain_unittest brpc_collector_premain_unittest.cpp)

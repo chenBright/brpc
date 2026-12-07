@@ -26,6 +26,7 @@
 #include "butil/macros.h"
 #include "bthread/bthread.h"
 #include "brpc/circuit_breaker.h"
+#include "brpc/errno.pb.h"
 #include "brpc/socket.h"
 #include "brpc/server.h"
 #include "echo.pb.h"
@@ -190,13 +191,14 @@ TEST_F(CircuitBreakerTest, canceled_requests_after_initialization) {
     EXPECT_EQ(1, _circuit_breaker.isolated_times());
 }
 
-TEST_F(CircuitBreakerTest, canceled_requests_in_half_open) {
+TEST_F(CircuitBreakerTest, canceled_requests_and_refused_reads_in_half_open) {
     GFLAGS_NAMESPACE::FlagSaver flag_saver;
     brpc::FLAGS_circuit_breaker_half_open_window_size = 2;
     _circuit_breaker.Reset();
     ASSERT_TRUE(_circuit_breaker.OnCallEnd(0, kLatency));
     for (int i = 0; i < 2 * kLongWindowSize; ++i) {
         ASSERT_TRUE(_circuit_breaker.OnCallEnd(ECANCELED, kLatency));
+        ASSERT_TRUE(_circuit_breaker.OnCallEnd(brpc::ERDMAREADALLOC, kLatency));
     }
     EXPECT_EQ(0, _circuit_breaker.isolated_times());
 

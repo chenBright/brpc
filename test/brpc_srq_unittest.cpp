@@ -17,6 +17,7 @@
 
 #include <gflags/gflags.h>
 #include <gtest/gtest.h>
+#include "rdma_read_test_helper.h"
 
 #if BRPC_WITH_RDMA
 #include <errno.h>
@@ -232,7 +233,7 @@ protected:
 
     void SetUp() override {
         if (!FLAGS_rdma_test_enable) {
-            GTEST_SKIP();
+            GTEST_SKIP() << "Enable RDMA hardware tests with --rdma_test_enable";
         }
         if (rdma::FLAGS_rdma_use_polling) {
             GTEST_SKIP() << "SRQ only supports event mode";
@@ -445,7 +446,26 @@ TEST_F(RdmaSrqPoolTest, zero_copy_attachment_outlives_worker) {
         ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
         received = cntl.response_attachment();
         ASSERT_TRUE(received.equals(expected));
-        ASSERT_NE(0u, rdma::SrqReceivePool::RegionId(received.fetch1()));
+        auto lkey = rdma::SrqReceivePool::RegionId(received.fetch1());
+        ASSERT_NE(0u, lkey);
+        auto block = received._front_ref().block;
+        ASSERT_NE(nullptr, block->ext());
+        EXPECT_EQ(lkey, block->ext()->rdma.lkey);
+        EXPECT_NE(0, block->flags & butil::IOBUF_BLOCK_FLAGS_RDMA_POOL);
+        EXPECT_EQ(0, block->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
+
+        // Rewrapping an interior SRQ range discovers its SEND key without
+        // publishing the receive pool for remote READ.
+        auto& ref = received._front_ref();
+        ASSERT_GT(ref.length, 1u);
+        butil::IOBuf slice;
+        ASSERT_EQ(0, slice.append_user_data(block->data + ref.offset + 1, ref.length - 1,
+                                           [](void*) {}));
+        auto wrapped = slice._front_ref().block;
+        ASSERT_NE(nullptr, wrapped->ext());
+        EXPECT_EQ(lkey, wrapped->ext()->rdma.lkey);
+        EXPECT_NE(0, wrapped->flags & butil::IOBUF_BLOCK_FLAGS_LKEY);
+        EXPECT_EQ(0, wrapped->flags & butil::IOBUF_BLOCK_FLAGS_RKEY);
         SocketUniquePtr socket;
         ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &socket));
         auto connection = SrqConnectionOf(socket);
@@ -635,9 +655,10 @@ TEST_F(RdmaSrqPoolTest, quiet_one_way_send_releases_user_memory) {
     ASSERT_EQ(0, data.append_user_data_with_meta(
         memory.get(), size, [connection, released](void* p) {
             (void)connection->IsWritable();
-            rdma::DeregisterMemoryForRdma(p);
-            free(p);
-            released->store(butil::monotonic_time_us(), butil::memory_order_release);
+            rdma::ReleaseRegisteredMemory(p, [released](void* base) {
+                free(base);
+                released->store(butil::monotonic_time_us(), butil::memory_order_release);
+            });
         }, lkey));
     memory.release();
     // An incomplete RPC elicits no response or credit request at this window
@@ -2335,9 +2356,10 @@ TEST_F(RdmaSrqPostTest, early_completion_does_not_wait_for_post_return) {
     butil::IOBuf data;
     ASSERT_EQ(0, data.append_user_data_with_meta(
         memory.get(), size, [released](void* p) {
-            rdma::DeregisterMemoryForRdma(p);
-            free(p);
-            released->fetch_add(1, butil::memory_order_release);
+            rdma::ReleaseRegisteredMemory(p, [released](void* base) {
+                free(base);
+                released->fetch_add(1, butil::memory_order_release);
+            });
         }, lkey));
     memory.release();
     butil::atomic<ssize_t> result{-1};
@@ -3094,8 +3116,7 @@ TEST_F(RdmaSrqResourceTest, failed_destruction_retains_memory_until_retry) {
 #endif  // BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {
-    testing::InitGoogleTest(&argc, argv);
-    GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
+    brpc::rdma_test::InitRdmaTest(argc, argv);
 #if BRPC_WITH_RDMA
     rdma::FLAGS_rdma_trace_verbose = true;
     rdma::FLAGS_rdma_memory_pool_max_regions = 2;

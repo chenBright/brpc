@@ -22,6 +22,7 @@
 #if BRPC_WITH_RDMA
 #include "bthread/bthread.h"
 #include "butil/time.h"
+#include "butil/memory/scope_guard.h"
 #include "brpc/rdma/block_pool.h"
 
 class BlockPoolTest : public ::testing::Test {
@@ -63,6 +64,11 @@ TEST_F(BlockPoolTest, single_thread) {
         EXPECT_TRUE(buf[i] != nullptr);
         EXPECT_EQ(0, GetBlockType(buf[i]));
     }
+    butil::IOBuf::MemoryRegistration::Rdma keys = {};
+    EXPECT_EQ(1u, GetRegionId(buf[0]));
+    EXPECT_EQ(butil::IOBUF_BLOCK_FLAGS_LKEY, GetRegionKeyFlags(buf[0], GetBlockSize(0), &keys));
+    EXPECT_EQ(1u, keys.lkey);
+    EXPECT_FALSE(GetRegionKeys(buf[0], 1, &keys));
     for (size_t i = 0; i < num; ++i) {
         DeallocBlock(buf[i]);
         buf[i] = nullptr;
@@ -87,6 +93,43 @@ TEST_F(BlockPoolTest, single_thread) {
     }
 
     DestroyBlockPool();
+}
+
+TEST_F(BlockPoolTest, keys_cover_only_the_registered_range) {
+    FLAGS_rdma_memory_pool_initial_size_mb = 32;
+    FLAGS_rdma_memory_pool_increase_size_mb = 32;
+    FLAGS_rdma_memory_pool_max_regions = 1;
+    FLAGS_rdma_memory_pool_buckets = 1;
+    static char* base;
+    static size_t length;
+    using Access = butil::IOBuf::RdmaAccess;
+    auto register_region = [](void* addr, size_t size, butil::IOBuf::MemoryRegistration::Rdma* keys) {
+        base = static_cast<char*>(addr);
+        length = size;
+        *keys = {0, 0};
+        return true;
+    };
+    for (auto access : {Access::LOCAL_ONLY, Access::REMOTE_READ}) {
+        if (access == Access::REMOTE_READ) {
+            ASSERT_TRUE(InitBlockPoolWithRdmaKeys(register_region));
+        } else {
+            ASSERT_TRUE(InitBlockPoolWithRdmaKeys(register_region, access));
+        }
+        BRPC_SCOPE_EXIT { DestroyBlockPool(); };
+        uint16_t flags = butil::IOBUF_BLOCK_FLAGS_LKEY;
+        if (access == Access::REMOTE_READ) {
+            flags |= butil::IOBUF_BLOCK_FLAGS_RKEY;
+        }
+        butil::IOBuf::MemoryRegistration::Rdma keys = {1, 1};
+        EXPECT_EQ(access == Access::REMOTE_READ, GetRegionKeys(base, length, &keys));
+        EXPECT_EQ(flags, GetRegionKeyFlags(base, length, &keys));
+        EXPECT_EQ(0u, keys.lkey);
+        EXPECT_EQ(0u, keys.rkey);
+        EXPECT_EQ(flags, GetRegionKeyFlags(base + length - 1, 1, &keys));
+        EXPECT_EQ(0, GetRegionKeyFlags(base + length - 1, 2, &keys));
+        EXPECT_EQ(0, GetRegionKeyFlags(base, SIZE_MAX, &keys));
+        EXPECT_EQ(0, GetRegionKeyFlags(base + length, 1, &keys));
+    }
 }
 
 static void* AllocAndDealloc(void* arg) {

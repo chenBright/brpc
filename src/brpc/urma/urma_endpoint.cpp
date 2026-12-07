@@ -631,8 +631,6 @@ class UrmaIOBuf : private butil::IOBuf {
 public:
     using butil::IOBuf::_ref_num;
     using butil::IOBuf::_ref_at;
-    using butil::IOBuf::fetch1;
-    using butil::IOBuf::get_first_data_meta;
     using butil::IOBuf::cutn;
     // Build the SGE for the current head block.
     // Returns bytes added, or -1 (errno set).
@@ -641,27 +639,24 @@ public:
                             size_t max_len) {
         size_t len = 0;
         while (*sge_index < max_sge && len < max_len && _ref_num() != 0) {
-            butil::IOBuf::BlockRef const& r = _ref_at(0);
-            const void* start = fetch1();
-            urma_target_seg_t* tseg =
-                GetPoolSegFor(const_cast<void*>(start));
-            if (!tseg) {
-                // User-registered memory: look up the seg handle.
-                uint64_t meta = get_first_data_meta();
-                if (meta != 0) {
-                    tseg = reinterpret_cast<urma_target_seg_t*>(
-                        static_cast<uintptr_t>(meta));
+            auto& r = _ref_at(0);
+            auto ext = r.block->ext();
+            auto tseg = ext != nullptr ?
+                static_cast<urma_target_seg_t*>(ext->urma_segment) : nullptr;
+            if (tseg == nullptr) {
+                // RegisterMemoryForUrma returns the segment handle as legacy metadata.
+                uint64_t meta = r.block->get_user_meta();
+                if (meta == 0) {
+                    errno = ERDMAMEM;
+                    return -1;
                 }
-            }
-            if (!tseg) {
-                errno = ERDMAMEM;
-                return -1;
+                tseg = reinterpret_cast<urma_target_seg_t*>(static_cast<uintptr_t>(meta));
             }
             size_t this_len = r.length;
             if (len + this_len > max_len) {
                 this_len = max_len - len;
             }
-            sglist[*sge_index].addr = reinterpret_cast<uint64_t>(start);
+            sglist[*sge_index].addr = reinterpret_cast<uint64_t>(r.block->data + r.offset);
             sglist[*sge_index].len = static_cast<uint32_t>(this_len);
             sglist[*sge_index].tseg = tseg;
             cutn(to, this_len);

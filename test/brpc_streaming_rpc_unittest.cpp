@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 #include <atomic>
+#include <climits>
 #include <unordered_map>
 #include "brpc/server.h"
 
@@ -31,6 +32,7 @@
 #include "brpc/socket.h"
 #include "brpc/stream_impl.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
+#include "butil/raw_pack.h"
 #include "echo.pb.h"
 
 class AfterAcceptStream {
@@ -413,6 +415,37 @@ public:
     std::atomic<int> failure_code{0};
     std::atomic<bool> closed{false};
 };
+
+TEST_F(StreamingRpcTest, oversized_initial_rpc_response_closes_only_the_stream) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "max_body_size", "4294967295").empty());
+    brpc::SocketId sid;
+    ASSERT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &sid));
+    brpc::SocketUniquePtr host;
+    ASSERT_EQ(0, brpc::Socket::Address(sid, &host));
+    BRPC_SCOPE_EXIT { host->SetFailed(); };
+    brpc::StreamId id;
+    ASSERT_EQ(0, brpc::Stream::Create(brpc::StreamOptions(), nullptr, &id, true));
+    brpc::ScopedStream guard(id);
+    brpc::StreamUniquePtr stream;
+    ASSERT_EQ(0, brpc::Stream::Address(id, &stream));
+
+    // The declared payload exceeds the parser's signed length, even though
+    // the stream's configured body limit permits it. Only the header is needed.
+    char header[12]{'P', 'R', 'P', 'C'};
+    butil::RawPacker(header + 4).pack32(uint32_t{INT_MAX} + 1).pack32(0);
+    butil::IOBuf data;
+    ASSERT_EQ(0, data.append(header, sizeof(header)));
+    brpc::StreamFrameMeta frame;
+    frame.set_stream_id(id);
+    frame.set_frame_type(brpc::FRAME_TYPE_DATA);
+    ASSERT_EQ(0, stream->OnReceived(frame, &data, host.get()));
+    ASSERT_TRUE(WaitForTrue([&] { return stream->Failed(); }, 2000));
+    ASSERT_EQ(0, bthread::execution_queue_join(stream->_consumer_queue));
+    EXPECT_EQ(EPROTO, stream->_error_code);
+    EXPECT_FALSE(host->Failed());
+}
 
 TEST_F(StreamingRpcTest, reject_malformed_feedback_frames) {
     brpc::Server server;

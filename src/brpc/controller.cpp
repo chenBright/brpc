@@ -83,6 +83,7 @@ BAIDU_REGISTER_ERRNO(brpc::ESHUTDOWNWRITE, "Shutdown write of socket");
 BAIDU_REGISTER_ERRNO(brpc::ERDMA, "RDMA verbs error");
 BAIDU_REGISTER_ERRNO(brpc::ERDMAMEM, "Memory not registered for RDMA");
 #endif
+BAIDU_REGISTER_ERRNO(brpc::ERDMAREADALLOC, "Failed to allocate RDMA READ request attachment");
 
 DECLARE_bool(log_as_json);
 
@@ -1420,12 +1421,7 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         _stream_creator != nullptr) { // let user decides the sending_sock
         // in the callback(according to connection_type) directly
         _current_call.sending_sock.reset(tmp_sock.release());
-        // TODO(gejun): Setting preferred index of single-connected socket
-        // has two issues:
-        //   1. race conditions. If a set perferred_index is overwritten by
-        //      another thread, the response back has to check protocols one
-        //      by one. This is a performance issue, correctness is unaffected.
-        //   2. thrashing between different protocols. Also a performance issue.
+        // Concurrent calls sharing this socket may update the response parser hint.
         _current_call.sending_sock->set_preferred_index(_preferred_index);
     } else {
         int rc = 0;
@@ -1528,7 +1524,12 @@ void Controller::IssueRPC(int64_t start_realtime_us) {
         }
         rc = _current_call.sending_sock->Write(user_packet_guard, &wopt);
     } else {
-        packet_size = packet.size();
+        if (_span) {
+            packet_size = packet.size();
+        }
+        if (_request_protocol == PROTOCOL_BAIDU_STD || _request_protocol == PROTOCOL_FLATBUFFERS_RPC) {
+            wopt.set_attachment_size(_request_attachment.size());
+        }
         rc = _current_call.sending_sock->Write(&packet, &wopt);
     }
     if (_span) {

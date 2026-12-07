@@ -21,20 +21,74 @@
 #include "brpc/event_dispatcher.h"
 #include "brpc/tcp_transport.h"
 #include "brpc/input_messenger.h"
+#include "brpc/policy/rpc_message_with_attachment.h"
 #include "brpc/rdma/rdma_endpoint.h"
 #include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rdma_read_allocator.h"
+#include "brpc/rdma/rdma_read_frame.h"
+#include "brpc/rdma/rq_connection.h"
 
 namespace brpc {
 DECLARE_bool(usercode_in_coroutine);
 DECLARE_bool(usercode_in_pthread);
+namespace rdma {
+DECLARE_bool(rdma_connect_srq);
+}
 
 extern SocketVarsCollector *g_vars;
+
+namespace {
+
+// On success the new bthread owns msg. On failure the caller still owns it.
+int StartMessageBthread(InputMessageBase* msg, bthread_attr_t attr, void* (*run)(void*)) {
+    attr.tag = bthread_self_tag();
+    attr.keytable_pool = msg->socket()->keytable_pool();
+    bthread_t th;
+    return bthread_start_background(&th, &attr, run, msg);
+}
+
+template <bool handles_refusal>
+void* ProcessAfterAttachmentRead(void* arg) {
+    auto msg = static_cast<policy::RpcMessageWithAttachment*>(arg);
+    if (!msg->WaitForAttachment(msg->socket())) {
+        msg->Destroy();
+        return nullptr;
+    }
+    if (!handles_refusal && msg->rdma_read_allocation_error) {
+        msg->socket()->SetFailed(EPROTONOSUPPORT, "RPC handler cannot process a refused RDMA READ");
+        msg->Destroy();
+        return nullptr;
+    }
+    if (!FLAGS_usercode_in_pthread) {
+        return Transport::ProcessInputMessage(msg);
+    }
+    // Waiting uses a suspendable bthread even when user code needs a pthread.
+    int rc = StartMessageBthread(msg, BTHREAD_ATTR_PTHREAD, Transport::ProcessInputMessage);
+    if (rc != 0) {
+        msg->socket()->SetFailed(rc, "Failed to schedule ready RDMA READ message");
+        msg->Destroy();
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+int RdmaTransport::SetupWrite(size_t attachment_size, butil::IOBuf* data) {
+    if (_rdma_state == RDMA_ON) {
+        return _rdma_ep->SetupWrite(attachment_size, data);
+    }
+    return 0;
+}
 
 void RdmaTransport::Init(Socket *socket, const SocketOptions &options) {
     CHECK(_rdma_ep == nullptr);
     if (options.socket_mode == SOCKET_MODE_RDMA) {
         _rdma_ep = new rdma::RdmaEndpoint(socket);
         _rdma_state = RDMA_UNKNOWN;
+        if (auto messenger = dynamic_cast<InputMessenger*>(options.user)) {
+            _prpc_read_handler = messenger->_prpc_read_handler.load(butil::memory_order_acquire);
+            _frpc_read_handler = messenger->_frpc_read_handler.load(butil::memory_order_acquire);
+        }
     } else {
         _rdma_state = RDMA_OFF;
         socket->_socket_mode = SOCKET_MODE_TCP;
@@ -140,34 +194,150 @@ void RdmaTransport::ProcessEvent(bthread_attr_t attr) {
     }
 }
 
+int RdmaTransport::ProcessRdmaMessages(
+        InputMessengerProcessor& processor, uint64_t received_us, uint64_t base_realtime,
+        rdma::ReadInputBatch* input, InputMessageClosure* last_msg) {
+    InputMessengerProcessor::MessageBatch batch(_socket, received_us, base_realtime, *last_msg);
+    if (input->new_bytes != 0) {
+        _socket->AddInputBytes(input->new_bytes);
+    }
+    int rc = ProcessRdmaParts(processor, input, &batch);
+    batch.DispatchLastMessage();
+    return rc;
+}
+
+int RdmaTransport::ProcessRdmaParts(
+        InputMessengerProcessor& processor, rdma::ReadInputBatch* input,
+        InputMessengerProcessor::MessageBatch* batch) {
+    // In [SEND A][READ B][SEND C], B is parsed from its own
+    // part.data. If A is incomplete, we could dispatch B and then consume
+    // C's header as the missing tail of A. A streaming parser may have
+    // consumed all of A's prefix, so check its state even when read_buf is empty.
+    auto at_message_boundary = [&]() {
+        if (processor.AtMessageBoundary()) {
+            return true;
+        }
+        _socket->SetFailed(EPROTO, "RDMA READ starts inside an unfinished message");
+        return false;
+    };
+    for (auto& part : input->parts) {
+        if (!part.IsRead()) {
+            processor.read_buf().append(part.data.movable());
+            if (processor.ProcessBufferedMessages(false, *batch) != 0) {
+                return -1;
+            }
+            continue;
+        }
+        if (!at_message_boundary()) {
+            return -1;
+        }
+
+        auto& header = part.rpc_header;
+        auto type = header.protocol;
+        InputMessenger::ReadHandler handler;
+        if (type == PROTOCOL_BAIDU_STD) {
+            handler = _prpc_read_handler;
+        } else if (type == PROTOCOL_FLATBUFFERS_RPC) {
+            handler = _frpc_read_handler;
+        }
+        int index = handler.index;
+        if (index < 0) {
+            _socket->SetFailed(-index, "No compatible handler for RDMA READ protocol %d: %s",
+                               type, berror(-index));
+            return -1;
+        }
+
+        int previous = _socket->preferred_index();
+        if (previous >= 0 && previous != index && _socket->CreatedByConnect() &&
+            !InputMessengerProcessor::IsSharedResponseProtocol(previous)) {
+            _socket->SetFailed(EPROTO, "Unexpected RDMA READ protocol %d on client protocol %d",
+                               type, previous);
+            return -1;
+        }
+
+        // A deferred or refused READ has only its inline bytes at this point.
+        // Its declared attachment length is still part of the inner RPC size.
+        if (part.allocation_error && !handler.handles_pending_attachment) {
+            _socket->SetFailed(EPROTONOSUPPORT, "RPC handler cannot process a refused RDMA READ");
+            return -1;
+        }
+        size_t size = part.data.size();
+        bool inline_only = part.allocation_error || (part.ready && part.ready->deliver_attachment);
+        uint64_t missing_bytes = inline_only ? part.attachment_size : 0;
+        if (size + missing_bytes != policy::RpcHeader::SIZE + uint64_t{header.body_size} ||
+            header.body_size > FLAGS_max_body_size || header.meta_size > header.body_size ||
+            part.attachment_size > header.body_size - header.meta_size) {
+            _socket->SetFailed(EPROTO, "RDMA READ requires exactly one message of protocol %d", type);
+            return -1;
+        }
+        auto rpc = policy::RpcMessageWithAttachment::Get();
+        if (rpc == nullptr) {
+            _socket->SetFailed(ENOMEM, "Failed to allocate RDMA READ message");
+            return -1;
+        }
+        part.data.pop_front(policy::RpcHeader::SIZE);
+        part.data.cutn(&rpc->meta, header.meta_size);
+        rpc->payload.swap(part.data);
+        rpc->rdma_read_attachment_size = part.attachment_size;
+        rpc->rdma_read_allocation_error = part.allocation_error;
+        rpc->attachment_ready = std::move(part.ready);
+        if (previous >= 0 && previous != index && !_socket->CreatedByConnect() &&
+            _socket->parsing_context() != nullptr) {
+            _socket->reset_parsing_context(nullptr);
+        }
+        _socket->set_preferred_index(index);
+        DestroyingPtr<InputMessageBase> msg(rpc);
+        if (processor.PrepareMessage(msg, index, size, *batch) != 0) {
+            return -1;
+        }
+        if (msg.get() == nullptr) {
+            continue;
+        }
+
+        // The built-in handlers validate inline metadata before waiting for
+        // the attachment. Keep any wait off the CQ and off pthread stacks.
+        auto run = ProcessInputMessage;
+        if (!handler.handles_pending_attachment) {
+            run = ProcessAfterAttachmentRead<false>;
+        } else if (FLAGS_usercode_in_pthread) {
+            run = ProcessAfterAttachmentRead<true>;
+        }
+        int rc = StartMessageBthread(msg.release(), BTHREAD_ATTR_NORMAL, run);
+        if (rc != 0) {
+            rpc->Destroy();
+            _socket->SetFailed(rc, "Failed to schedule RDMA READ message");
+            return -1;
+        }
+    }
+    // We may have seen B's READ header while admission is pending or its
+    // inline bytes are incomplete. The loop has no part for B yet, but the
+    // header already tells us that A must end here.
+    if (input->requires_message_boundary_at_end && !at_message_boundary()) {
+        return -1;
+    }
+    return 0;
+}
+
 void RdmaTransport::QueueMessage(InputMessageClosure& input_msg,
                                  int* num_bthread_created, bool last_msg) {
     if (last_msg && !rdma::FLAGS_rdma_use_polling) {
         return;
     }
     InputMessageBase* to_run_msg = input_msg.release();
-    if (!to_run_msg) {
+    if (to_run_msg == nullptr) {
         return;
     }
 
-    if (rdma::FLAGS_rdma_disable_bthread) {
+    if (rdma::FLAGS_rdma_disable_bthread || FLAGS_usercode_in_coroutine) {
         ProcessInputMessage(to_run_msg);
         return;
     }
-    // Create bthread for last_msg. The bthread is not scheduled
-    // until bthread_flush() is called (in the worse case).
+    // MessageBatch flushes the bthreads queued with BTHREAD_NOSIGNAL.
+    bthread_attr_t attr = (FLAGS_usercode_in_pthread ?
+        BTHREAD_ATTR_PTHREAD : BTHREAD_ATTR_NORMAL) | BTHREAD_NOSIGNAL;
+    bthread_attr_set_name(&attr, "ProcessInputMessage");
 
-    // TODO(gejun): Join threads.
-    bthread_t th;
-    bthread_attr_t tmp = (FLAGS_usercode_in_pthread ?
-                                      BTHREAD_ATTR_PTHREAD :
-                                                                    BTHREAD_ATTR_NORMAL) | BTHREAD_NOSIGNAL;
-    tmp.keytable_pool = _socket->keytable_pool();
-    tmp.tag = bthread_self_tag();
-    bthread_attr_set_name(&tmp, "ProcessInputMessage");
-
-    if (!FLAGS_usercode_in_coroutine && bthread_start_background(
-            &th, &tmp, ProcessInputMessage, to_run_msg) == 0) {
+    if (StartMessageBthread(to_run_msg, attr, ProcessInputMessage) == 0) {
         ++*num_bthread_created;
     } else {
         ProcessInputMessage(to_run_msg);
@@ -181,26 +351,31 @@ void RdmaTransport::Debug(std::ostream &os) {
 }
 
 int RdmaTransport::ContextInitOrDie(bool serverOrNot, const void* _options) {
+    bthread_tag_t tag;
     if (serverOrNot) {
-        if (!OptionsAvailableOverRdma(static_cast<const ServerOptions *>(_options))) {
+        auto options = static_cast<const ServerOptions*>(_options);
+        if (!OptionsAvailableOverRdma(options)) {
             return -1;
         }
-        rdma::GlobalRdmaInitializeOrDie();
-        if (!rdma::InitPollingModeWithTag(static_cast<const ServerOptions *>(_options)->bthread_tag)) {
-            return -1;
-        }
+        tag = options->bthread_tag;
     } else {
         if (!OptionsAvailableForRdma(static_cast<const ChannelOptions *>(_options))) {
             return -1;
         }
-        rdma::GlobalRdmaInitializeOrDie();
-        if (!rdma::InitPollingModeWithTag(bthread_self_tag())) {
+        tag = bthread_self_tag();
+    }
+    rdma::GlobalRdmaInitializeOrDie();
+    // A client starting with SRQ can initialize its target pool in the v3
+    // private-RQ hello if the peer declines SRQ. Servers can accept either mode.
+    if ((serverOrNot || !rdma::FLAGS_rdma_connect_srq || !rdma::IsSrqAvailable()) &&
+        rdma::RqConnection::CanNegotiateRead()) {
+        int rc = rdma::GetReceiveAllocator(nullptr);
+        if (rc != 0) {
+            errno = rc;
             return -1;
         }
-        return 0;
     }
-
-    return 0;
+    return rdma::InitPollingModeWithTag(tag) ? 0 : -1;
 }
 
 bool RdmaTransport::OptionsAvailableForRdma(const ChannelOptions* opt) {

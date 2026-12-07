@@ -42,6 +42,8 @@ public:
     virtual ~Transport() = default;
     virtual void Init(Socket* socket, const SocketOptions& options) = 0;
     virtual void Release() = 0;
+    // Frame a serialized write before any of its bytes are sent.
+    virtual int SetupWrite(size_t, butil::IOBuf*) { return 0; }
     virtual int Reset(int32_t expected_nref) = 0;
     virtual std::shared_ptr<AppConnect> Connect() = 0;
     virtual int CutFromIOBuf(butil::IOBuf* buf) = 0;

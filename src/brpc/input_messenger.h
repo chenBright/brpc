@@ -19,6 +19,7 @@
 #ifndef BRPC_INPUT_MESSENGER_H
 #define BRPC_INPUT_MESSENGER_H
 
+#include <errno.h>
 #include "butil/iobuf.h"                    // butil::IOBuf
 #include "brpc/socket.h"              // SocketId, SocketUser
 #include "brpc/parse_result.h"        // ParseResult
@@ -156,6 +157,17 @@ private:
     size_t _capacity;
 
     butil::Mutex _add_handler_mutex;
+
+    struct ReadHandler {
+        // A negative errno records why this slot cannot accept a READ.
+        int index{-EPROTO};
+        bool handles_pending_attachment{false};
+    };
+    void CacheReadHandler(int index);
+    // Registration publishes these to new sockets. Keep the same messenger
+    // layout for callers built with or without BRPC_WITH_RDMA.
+    butil::atomic<ReadHandler> _prpc_read_handler{ReadHandler{}};
+    butil::atomic<ReadHandler> _frpc_read_handler{ReadHandler{}};
 };
 
 // Get the global InputMessenger at client-side.

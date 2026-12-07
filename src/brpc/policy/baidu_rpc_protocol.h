@@ -19,10 +19,16 @@
 #ifndef BRPC_POLICY_BRPC_PROTOCOL_H
 #define BRPC_POLICY_BRPC_PROTOCOL_H
 
+#include <limits.h>
 #include "brpc/protocol.h"
 
 namespace brpc {
 namespace policy {
+
+// Both request and response processing represent the payload length as an int.
+inline bool IsRpcBodyTooLarge(uint32_t body_size, uint32_t meta_size, uint64_t limit) {
+    return body_size > limit || (body_size >= meta_size && body_size - meta_size > INT_MAX);
+}
 
 // Parse binary format of baidu_std
 ParseResult ParseRpcMessage(butil::IOBuf* source, Socket *socket, bool read_eof,

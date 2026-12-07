@@ -185,16 +185,12 @@ CircuitBreaker::CircuitBreaker()
 }
 
 bool CircuitBreaker::OnCallEnd(int error_code, int64_t latency) {
-    // If the server has reached its maximum concurrency, it will return
-    // ELIMIT directly when a new request arrives. This usually means that
-    // the entire downstream cluster is overloaded. If we isolate nodes at
-    // this time, may increase the pressure on downstream. On the other hand,
-    // since the latency corresponding to ELIMIT is usually very small, we
-    // cannot handle it as a successful request. Here we simply ignore the requests
-    // that returned ELIMIT.
+    // A server can reject a request before dispatch at its concurrency limit
+    // or when it cannot allocate a READ target. Isolating it would increase
+    // pressure on the remaining servers.
     // Canceled requests do not indicate a server failure and should not
     // contribute samples or count as successful half-open probes either.
-    if (error_code == ELIMIT || error_code == ECANCELED) {
+    if (error_code == ELIMIT || error_code == ERDMAREADALLOC || error_code == ECANCELED) {
         return true;
     }
     if (_broken.load(butil::memory_order_relaxed)) {

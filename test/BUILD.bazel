@@ -289,6 +289,32 @@ config_setting(
     },
 )
 
+# Run the private-RQ integration suite against a local HCA.
+cc_test(
+    name = "brpc_rdma_read_hardware_test",
+    srcs = ["brpc_rdma_read_unittest.cpp"],
+    args = [
+        "--gtest_filter=RdmaOneSidedTest.*",
+        "--rdma_test_enable=true",
+    ],
+    copts = COPTS,
+    tags = [
+        "external",
+        "local",
+        "manual",
+    ],
+    target_compatible_with = select({
+        "//bazel/config:brpc_with_rdma": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        ":cc_test_proto",
+        ":rdma_test_helper",
+        "//:brpc",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 # Requires real RDMA hardware; run only when this target is explicitly selected.
 cc_test(
     name = "brpc_flatbuffers_rdma_unittest",
@@ -307,6 +333,7 @@ cc_test(
         "//conditions:default": ["@platforms//:incompatible"],
     }),
     deps = [
+        ":rdma_test_helper",
         "//:brpc",
         "@com_google_googletest//:gtest",
     ],
@@ -336,7 +363,12 @@ cc_test(
 
 cc_library(
     name = "rdma_test_helper",
-    hdrs = ["rdma_test_helper.h"],
+    srcs = ["rdma_test_helper.cpp"],
+    hdrs = [
+        "rdma_read_test_helper.h",
+        "rdma_test_helper.h",
+    ],
+    copts = COPTS,
     deps = [
         ":cc_test_proto",
         "//:brpc",
@@ -370,6 +402,20 @@ generate_unittests(
     data = [
         ":test_runfiles_root_data",
     ],
+    per_test_srcs = {
+        "brpc_rdma_unittest.cpp": [
+            "rdma_handshake_unittest.cpp",
+            "rdma_handshake_negotiation_unittest.cpp",
+            "rdma_rpc_unittest.cpp",
+            "rdma_read_verbs_test.h",
+            "rdma_read_verbs_unittest.cpp",
+            "rdma_read_flow_control_unittest.cpp",
+        ],
+        "brpc_rdma_read_unittest.cpp": [
+            "rdma_read_delivery_unittest.cpp",
+            "rdma_read_session_unittest.cpp",
+        ],
+    },
     # brpc_redis_unittest forks a real redis-server located via PATH. Tag it
     # "external" so bazel always re-runs it (never serves a cached pass that
     # actually skipped) and "local" so it runs outside the sandbox, where the

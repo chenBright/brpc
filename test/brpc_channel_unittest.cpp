@@ -34,9 +34,9 @@
 #include "brpc/socket.h"
 #include "brpc/acceptor.h"
 #include "brpc/server.h"
+#include "brpc/policy/rpc_message_with_attachment.h"
 #include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"
-#include "brpc/policy/most_common_message.h"
 #include "brpc/policy/public_pbrpc_protocol.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "brpc/policy/dynpart_load_balancer.h"
@@ -173,8 +173,7 @@ public:
 };
 
 static bool VerifyMyRequest(const brpc::InputMessageBase* msg_base) {
-    const brpc::policy::MostCommonMessage* msg = 
-        static_cast<const brpc::policy::MostCommonMessage*>(msg_base);
+    auto msg = static_cast<const brpc::policy::RpcMessageWithAttachment*>(msg_base);
     brpc::Socket* ptr = msg->socket();
     
     brpc::policy::RpcMeta meta;
@@ -342,8 +341,8 @@ protected:
     }
 
     static void ProcessRpcRequest(brpc::InputMessageBase* msg_base) {
-        brpc::DestroyingPtr<brpc::policy::MostCommonMessage> msg(
-            static_cast<brpc::policy::MostCommonMessage*>(msg_base));
+        brpc::DestroyingPtr<brpc::policy::RpcMessageWithAttachment> msg(
+            static_cast<brpc::policy::RpcMessageWithAttachment*>(msg_base));
         brpc::SocketUniquePtr ptr(msg->ReleaseSocket());
         const brpc::AuthContext* auth = ptr->auth_context();
         if (auth) {
@@ -2417,7 +2416,7 @@ TEST(ResponseSocketTest, baidu_response_requires_sending_socket) {
     meta.set_correlation_id(cntl.current_id().value);
     meta.mutable_response()->set_error_code(0);
     auto make_response = [&meta](brpc::Socket* socket) {
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto msg = brpc::policy::RpcMessageWithAttachment::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         EXPECT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoResponse response;
@@ -2549,7 +2548,7 @@ TEST(BaiduAttachmentSizeTest, negative_response_attachment_size_is_rejected) {
         meta.set_correlation_id(cntl.current_id().value);
         meta.mutable_response()->set_error_code(0);
         meta.set_attachment_size(attachment_size);
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto msg = brpc::policy::RpcMessageWithAttachment::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoResponse response;
@@ -2594,7 +2593,7 @@ TEST(BaiduAttachmentSizeTest, negative_request_attachment_size_is_rejected) {
             test::EchoService::descriptor()->full_name());
         meta.mutable_request()->set_method_name("Echo");
         meta.set_attachment_size(attachment_size);
-        auto* msg = brpc::policy::MostCommonMessage::Get();
+        auto msg = brpc::policy::RpcMessageWithAttachment::Get();
         butil::IOBufAsZeroCopyOutputStream meta_stream(&msg->meta);
         ASSERT_TRUE(meta.SerializeToZeroCopyStream(&meta_stream));
         test::EchoRequest request;

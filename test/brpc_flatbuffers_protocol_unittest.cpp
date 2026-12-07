@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include <vector>
 #include "butil/endpoint.h"
 #include "butil/fd_guard.h"
+#include "butil/time.h"
 #include "brpc/authenticator.h"
 #include "brpc/channel.h"
 #include "brpc/closure_guard.h"
@@ -53,7 +55,10 @@
 #include "brpc/retry_policy.h"
 #include "brpc/policy/flatbuffers_protocol.h"
 #include "brpc/policy/flatbuffers_rpc_meta_generated.h"
-#include "brpc/policy/most_common_message.h"
+#include "brpc/policy/rpc_message_with_attachment.h"
+#if BRPC_WITH_RDMA
+#include "brpc/rdma/rdma_read_frame.h"
+#endif
 #include "brpc/server.h"
 #include "brpc/socket.h"
 #include "brpc/stream.h"
@@ -494,8 +499,8 @@ TEST(FlatBuffersFramingTest, FragmentedUnalignedAndExtendedMetadata) {
         brpc::ParseResult result = brpc::policy::ParseFlatBuffersMessage(
             &input, nullptr, false, nullptr);
         ASSERT_EQ(brpc::PARSE_OK, result.error());
-        brpc::DestroyingPtr<brpc::policy::MostCommonMessage> parsed(
-            static_cast<brpc::policy::MostCommonMessage*>(result.message()));
+        brpc::DestroyingPtr<brpc::policy::RpcMessageWithAttachment> parsed(
+            static_cast<brpc::policy::RpcMessageWithAttachment*>(result.message()));
         EXPECT_EQ(meta, parsed->meta.to_string());
         EXPECT_EQ(Bytes(payload) + "att", parsed->payload.to_string());
         EXPECT_EQ("next", input.to_string());
@@ -515,8 +520,8 @@ TEST(FlatBuffersFramingTest, EmptyMetadataIsSafelySeparatedForProcessorValidatio
         brpc::ParseResult result = brpc::policy::ParseFlatBuffersMessage(
             &input, nullptr, false, nullptr);
         ASSERT_EQ(brpc::PARSE_OK, result.error());
-        brpc::DestroyingPtr<brpc::policy::MostCommonMessage> parsed(
-            static_cast<brpc::policy::MostCommonMessage*>(result.message()));
+        brpc::DestroyingPtr<brpc::policy::RpcMessageWithAttachment> parsed(
+            static_cast<brpc::policy::RpcMessageWithAttachment*>(result.message()));
         EXPECT_EQ(meta_size, parsed->meta.size());
         EXPECT_EQ("x", parsed->payload.to_string());
         EXPECT_TRUE(input.empty());
@@ -2161,22 +2166,221 @@ TEST(FlatBuffersResponseTest, SchemaVerificationIsExplicitlyTheCallersResponsibi
 }
 
 // Builds a response frame for `cid' as if it had arrived on `socket'.
-brpc::policy::MostCommonMessage* MakeFlatBuffersResponse(
+brpc::policy::RpcMessageWithAttachment* MakeFlatBuffersResponse(
         const Message& payload, brpc::CallId cid, brpc::Socket* socket) {
-    brpc::policy::MostCommonMessage* msg = brpc::policy::MostCommonMessage::Get();
+    brpc::policy::RpcMessageWithAttachment* msg = brpc::policy::RpcMessageWithAttachment::Get();
     msg->meta.append(ResponseMeta(payload.size(), 0, cid.value));
     msg->payload.append(Bytes(payload));
     socket->ReAddress(&msg->_socket);
     return msg;
 }
 
-brpc::SocketUniquePtr CreateTestSocket() {
+brpc::SocketUniquePtr CreateTestSocket(int fd) {
     brpc::SocketId id;
     brpc::SocketUniquePtr ptr;
-    EXPECT_EQ(0, brpc::Socket::Create(brpc::SocketOptions(), &id));
+    brpc::SocketOptions options;
+    options.fd = fd;
+    EXPECT_EQ(0, brpc::Socket::Create(options, &id));
     EXPECT_EQ(0, brpc::Socket::Address(id, &ptr));
     return ptr;
 }
+
+TEST_F(FlatBuffersProtocolTest, RefusedReadSendsErrorAndKeepsServingOnTheSameSocket) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard peer(fds[0]);
+    auto socket = CreateTestSocket(fds[1]);
+    ASSERT_TRUE(socket);
+    auto request = MakePayload();
+    ASSERT_EQ(0, server.ResetMaxConcurrency(1));
+    brpc::ServerPrivateAccessor accessor(&server);
+    struct {
+        int allocation_error;
+        int response_error;
+    } cases[] = {
+        {EAGAIN, brpc::ERDMAREADALLOC}, {EINVAL, brpc::ERDMAREADALLOC},
+        {0, brpc::ELIMIT}, {0, 0},
+    };
+    for (auto test : cases) {
+        SCOPED_TRACE(test.response_error);
+        brpc::Controller occupying_call;
+        if (test.response_error) {
+            ASSERT_TRUE(accessor.AddConcurrency(&occupying_call));
+        }
+        auto message = brpc::policy::RpcMessageWithAttachment::Get();
+        message->meta.append(RequestMeta(method(), request.size(), 1, 99));
+        message->payload.append(Bytes(request));
+        message->rdma_read_attachment_size = 1;
+#if BRPC_WITH_RDMA
+        // Exercise a late refusal and a successful late allocation with an
+        // inline-only payload when the handler first validates FlatBuffers meta.
+        if (test.allocation_error == EINVAL || test.response_error == 0) {
+            message->attachment_ready = std::make_shared<brpc::rdma::ReadAttachmentReady>();
+            auto& ready = *message->attachment_ready;
+            ready.deliver_attachment = true;
+            ready.allocation_error = test.allocation_error;
+            if (!ready.allocation_error) {
+                ready.data.append("x");
+            }
+            ready.Finish(0);
+        } else
+#endif
+        {
+            message->rdma_read_allocation_error = test.allocation_error;
+            if (!test.allocation_error) {
+                message->payload.append("x");
+            }
+        }
+        message->_received_us = butil::cpuwide_time_us();
+        message->_arg = &server;
+        socket->ReAddress(&message->_socket);
+        socket->PostponeEOF();
+        brpc::policy::ProcessFlatBuffersRequest(message);
+        accessor.RemoveConcurrency(&occupying_call);
+
+        std::string meta, payload;
+        ASSERT_TRUE(ReadFrame(peer, &meta, &payload));
+        ResponseFields reply;
+        ASSERT_TRUE(DecodeResponseMeta(meta, &reply));
+        EXPECT_EQ(99u, reply.correlation_id);
+        EXPECT_EQ(test.response_error, reply.error_code);
+        EXPECT_EQ(test.response_error ? 0 : 1, service.entered.load());
+        EXPECT_EQ(test.response_error ? 0u : 1u, reply.attachment_size);
+        EXPECT_EQ(test.response_error != 0, payload.empty());
+    }
+    socket->SetFailed();
+}
+
+TEST(FlatBuffersReadTest, RefusedResponseCompletesOnlyTheRpc) {
+    auto socket = CreateTestSocket(-1);
+    ASSERT_TRUE(socket);
+    brpc::Controller cntl;
+    socket->ReAddress(&cntl._current_call.sending_sock);
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(cntl.call_id(), nullptr, 2));
+    ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
+    auto msg = brpc::policy::RpcMessageWithAttachment::Get();
+    auto payload = MakePayload();
+    msg->meta.append(ResponseMeta(payload.size(), 1, cntl.current_id().value));
+    msg->payload.append(Bytes(payload));
+    msg->rdma_read_attachment_size = 1;
+    msg->rdma_read_allocation_error = ENOMEM;
+    msg->_received_us = butil::cpuwide_time_us();
+    socket->ReAddress(&msg->_socket);
+    brpc::policy::ProcessFlatBuffersResponse(msg);
+    EXPECT_EQ(brpc::ERESPONSE, cntl.ErrorCode());
+    EXPECT_NE(std::string::npos, cntl.ErrorText().find(berror(ENOMEM)));
+    EXPECT_FALSE(socket->Failed());
+    EXPECT_TRUE(cntl.response_attachment().empty());
+    socket->SetFailed();
+}
+
+#if BRPC_WITH_RDMA
+TEST_F(FlatBuffersProtocolTest, FailedReadReturnsBeforeMethodAdmission) {
+    auto echo = method();
+    auto property = brpc::ServerPrivateAccessor(&server).FindFlatBuffersMethodPropertyByIndex(
+        echo->service()->index(), echo->index());
+    ASSERT_NE(nullptr, property);
+    auto status = property->status;
+    ASSERT_NE(nullptr, status);
+    auto socket = CreateTestSocket(-1);
+    ASSERT_NE(nullptr, socket.get());
+    Message request = MakePayload();
+    auto ready = std::make_shared<brpc::rdma::ReadAttachmentReady>();
+    auto message = brpc::policy::RpcMessageWithAttachment::Get();
+    message->meta.append(RequestMeta(echo, request.size(), 1, 99));
+    message->payload.append(Bytes(request));
+    message->payload.append("x");
+    message->rdma_read_attachment_size = 1;
+    message->attachment_ready = ready;
+    message->_arg = &server;
+    socket->ReAddress(&message->_socket);
+    socket->PostponeEOF();
+    ready->Finish(EIO);
+    brpc::policy::ProcessFlatBuffersRequest(message);
+    // Admitting the request would record the READ failure as a method error.
+    EXPECT_EQ(0, status->_nerror_bvar.get_value());
+    EXPECT_EQ(0, status->_nconcurrency.load());
+    EXPECT_EQ(0, service.entered.load());
+    socket->SetFailed();
+
+    brpc::Controller cntl;
+    Message response;
+    channel.FBCallMethod(echo, &cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    ExpectReply(response, request, echo);
+    EXPECT_EQ(1, service.entered.load());
+}
+
+TEST(FlatBuffersReadTest, InvalidMetadataOrAttachmentBoundaryFailsTheConnection) {
+    brpc::Server server;
+    for (auto process : {brpc::policy::ProcessFlatBuffersRequest,
+                         brpc::policy::ProcessFlatBuffersResponse}) {
+        for (int variant = 0; variant < 4; ++variant) {
+            SCOPED_TRACE(variant);
+            auto socket = CreateTestSocket(-1);
+            ASSERT_NE(nullptr, socket.get());
+            auto message = brpc::policy::RpcMessageWithAttachment::Get();
+            uint32_t attachment_size = variant == 0 ? 1 : 2;
+            uint32_t message_size = variant == 1 ? 4 : 5 - attachment_size;
+            if (variant == 2) {
+                message->meta.append("x");
+            } else if (process == brpc::policy::ProcessFlatBuffersRequest) {
+                message->meta.append(EncodeRequestMeta({0, 0, message_size, attachment_size, 99}));
+            } else {
+                message->meta.append(ResponseMeta(message_size, attachment_size, 99));
+            }
+            if (variant == 3) {
+                message->rdma_read_allocation_error = EAGAIN;
+                message->payload.append("ab"); // The metadata declares three inline bytes.
+            } else {
+                message->payload.append("abcde");
+            }
+            message->rdma_read_attachment_size = 2;
+            message->attachment_ready = std::make_shared<brpc::rdma::ReadAttachmentReady>();
+            message->attachment_ready->Finish(EIO);
+            message->_arg = &server;
+            socket->ReAddress(&message->_socket);
+            socket->PostponeEOF();
+            process(message);
+            EXPECT_EQ(EPROTO, socket->non_zero_error_code());
+            socket->SetFailed();
+        }
+    }
+}
+
+TEST(FlatBuffersReadTest, FailedResponseReadReturnsWhileCallIdIsLocked) {
+    Message payload = MakePayload();
+    Message response;
+    brpc::Controller cntl;
+    cntl._response = &response;
+    auto socket = CreateTestSocket(-1);
+    ASSERT_NE(nullptr, socket.get());
+    socket->ReAddress(&cntl._current_call.sending_sock);
+    auto ready = std::make_shared<brpc::rdma::ReadAttachmentReady>();
+    auto cid = cntl.call_id();
+    ASSERT_EQ(0, bthread_id_lock_and_reset_range(cid, nullptr, 2));
+    auto message = MakeFlatBuffersResponse(payload, cntl.current_id(), socket.get());
+    message->meta.clear();
+    message->meta.append(ResponseMeta(payload.size(), 1, cntl.current_id().value));
+    message->payload.append("x");
+    message->rdma_read_attachment_size = 1;
+    message->attachment_ready = ready;
+    auto worker = std::async(std::launch::async, [message] {
+        brpc::policy::ProcessFlatBuffersResponse(message);
+    });
+    ready->Finish(EIO);
+    auto status = worker.wait_for(std::chrono::milliseconds(kWaitTimeoutMs));
+    EXPECT_EQ(0, bthread_id_unlock(cid));
+    worker.get();
+    EXPECT_EQ(std::future_status::ready, status);
+    EXPECT_EQ(0u, response.size());
+    EXPECT_TRUE(cntl.response_attachment().empty());
+
+    brpc::policy::ProcessFlatBuffersResponse(
+        MakeFlatBuffersResponse(payload, cntl.current_id(), socket.get()));
+    EXPECT_EQ(Bytes(payload), Bytes(response));
+}
+#endif
 
 TEST(FlatBuffersResponseTest, ResponseFromForeignSocketIsDropped) {
     const Message expected = MakePayload(64, 7);
@@ -2185,8 +2389,8 @@ TEST(FlatBuffersResponseTest, ResponseFromForeignSocketIsDropped) {
     cntl._response = &response;
     ASSERT_EQ(0, bthread_id_lock_and_reset_range(cntl.call_id(), nullptr, 2));
     ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
-    brpc::SocketUniquePtr sending = CreateTestSocket();
-    brpc::SocketUniquePtr foreign = CreateTestSocket();
+    brpc::SocketUniquePtr sending = CreateTestSocket(-1);
+    brpc::SocketUniquePtr foreign = CreateTestSocket(-1);
     ASSERT_TRUE(sending && foreign);
     sending->ReAddress(&cntl._current_call.sending_sock);
 
@@ -2212,7 +2416,7 @@ TEST(FlatBuffersResponseTest, ResponseFromPreviousRetryIsDropped) {
     const brpc::CallId previous_id = cntl.current_id();
     cntl._current_call.nretry = 1;
     ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
-    brpc::SocketUniquePtr sending = CreateTestSocket();
+    brpc::SocketUniquePtr sending = CreateTestSocket(-1);
     ASSERT_TRUE(sending);
     sending->ReAddress(&cntl._current_call.sending_sock);
 
@@ -2236,8 +2440,8 @@ TEST(FlatBuffersResponseTest, UnfinishedBackupAttemptMatchesOnlyItsOwnSocket) {
     ASSERT_EQ(0, bthread_id_lock_and_reset_range(cntl.call_id(), nullptr, 3));
     ASSERT_EQ(0, bthread_id_unlock(cntl.current_id()));
     const brpc::CallId first_id = cntl.current_id();
-    brpc::SocketUniquePtr first = CreateTestSocket();
-    brpc::SocketUniquePtr backup = CreateTestSocket();
+    brpc::SocketUniquePtr first = CreateTestSocket(-1);
+    brpc::SocketUniquePtr backup = CreateTestSocket(-1);
     ASSERT_TRUE(first && backup);
     first->ReAddress(&cntl._current_call.sending_sock);
     // Mirror starting a backup request: keep the first attempt and its socket.

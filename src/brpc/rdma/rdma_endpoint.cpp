@@ -85,6 +85,10 @@ void RdmaEndpoint::Reset() {
     _input_processor.Reset();
 }
 
+int RdmaEndpoint::SetupWrite(size_t attachment_size, butil::IOBuf* data) {
+    return _connection != nullptr ? _connection->SetupWrite(attachment_size, data) : 0;
+}
+
 void RdmaEndpoint::SelectQueueMode(RdmaQueueMode mode) {
     _queue_mode = mode;
     _local_info = DefaultRdmaLocalInfo(mode);
@@ -669,10 +673,7 @@ int RdmaEndpoint::FinishClientHandshake(State outcome) {
 }
 
 static bool ServerAcceptsSrq() {
-    // Read through gflags so a concurrent /flags update is synchronized.
-    std::string value;
-    return GFLAGS_NAMESPACE::GetCommandLineOption("rdma_accept_srq", &value) &&
-           value == "true" && IsSrqAvailable();
+    return FLAGS_rdma_accept_srq && IsSrqAvailable();
 }
 
 // Server-side handshake entry: the state machine.
@@ -945,6 +946,19 @@ int RdmaEndpoint::Deliver(RdmaConnection* source, butil::IOBuf* data,
     const int64_t base_realtime = butil::gettimeofday_us() - received_us;
     return _input_processor.ProcessNewMessage(
         bytes, false, received_us, base_realtime, last_msg);
+}
+
+int RdmaEndpoint::Deliver(RdmaConnection* source, ReadInputBatch* batch,
+                          InputMessageClosure* last_msg) {
+    if (!OwnsConnection(source)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+    int64_t received_us = butil::cpuwide_time_us();
+    int64_t base_realtime = butil::gettimeofday_us() - received_us;
+    auto transport = static_cast<RdmaTransport*>(_socket->_transport.get());
+    return transport->ProcessRdmaMessages(_input_processor, received_us, base_realtime,
+                                          batch, last_msg);
 }
 
 std::string RdmaEndpoint::GetStateStr() const {
