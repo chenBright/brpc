@@ -139,6 +139,7 @@ SRQ 适用于海量连接、稀疏请求的 RPC 场景。例如，客户端需�
 * `rdma_connect_srq` 控制出站连接请求的接收队列，默认 `false`（专用 RQ）。设为 `true` 时优先请求 SRQ。
 * `rdma_accept_srq` 控制整个进程对新入站 SRQ 握手的准入，默认 `true`。设为 `false` 后，服务端在分配 SRQ 资源前静默回复 `declined=true`。v2 和 v3 的专用 RQ 请求仍按原流程协商。已有 worker 和接收池继续供已建立的 SRQ 连接使用。服务端在每次新的入站 SRQ 握手时读取一次开关。若 `immutable_flags=false`，可通过 `/flags` 在线修改。
 * `rdma_srq_workers`：每个 bthread tag 的 worker 数量，默认 4。
+* `rdma_srq_spin_us` 控制事件模式下共享 TX/RX CQ 的空闲自旋时间，取值为 0 至 1000 微秒，默认 0（关闭）。每次轮询读到 CQE 都会重置空闲计时。每个事件处理任务仅能在读到首个 CQE 后的 32 微秒内自旋，交付和调度耗时也计入预算。即使配置值超过 32 微秒，受单次任务总预算限制，实际自旋窗口最长仍为 32 微秒。短自旋可以减少突发流量下的唤醒次数，但会增加队列空闲时的 CPU 开销。如需启用，建议从 2～8 微秒开始评估：多连接并发较高、注重 CPU 效率时优先尝试 2；单 worker 活跃连接较少、对尾延迟更敏感时可尝试 8；流量极稀疏或 CPU 受限时建议保持 0。
 * `rdma_srq_depth`：SRQ 中接收请求（WR）的目标数量，也用于配置 RX CQ 容量，默认 2048。
 * `rdma_srq_pool_blocks`：接收内存池的块数上限，包含供网卡接收、空闲和上层持有的块，默认 16384。
 * `rdma_srq_pool_grow_blocks`：运行时每次后台扩容的块数，默认 256。

@@ -51,6 +51,7 @@ DECLARE_int32(rdma_client_handshake_version);
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_zerocopy_min_size);
 DECLARE_int32(rdma_srq_workers);
+DECLARE_int32(rdma_srq_spin_us);
 DECLARE_int32(rdma_srq_depth);
 DECLARE_int32(rdma_srq_pool_blocks);
 DECLARE_int32(rdma_srq_pool_grow_blocks);
@@ -131,6 +132,19 @@ TEST(RdmaSrqOptionsTest, requires_event_mode_and_valid_worker_count) {
         EXPECT_TRUE(rdma::ValidateSrqOptions());
         rdma::FLAGS_rdma_srq_workers = 0;
         EXPECT_FALSE(rdma::ValidateSrqOptions());
+    }
+}
+
+TEST(RdmaSrqOptionsTest, validates_spin_interval) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = false;
+    for (int us : {0, 2, 1000}) {
+        rdma::FLAGS_rdma_srq_spin_us = us;
+        EXPECT_TRUE(rdma::ValidateSrqOptions()) << us;
+    }
+    for (int us : {-1, 1001}) {
+        rdma::FLAGS_rdma_srq_spin_us = us;
+        EXPECT_FALSE(rdma::ValidateSrqOptions()) << us;
     }
 }
 

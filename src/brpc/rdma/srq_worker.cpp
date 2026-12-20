@@ -36,6 +36,8 @@
 #include "butil/macros.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/object_pool.h"
+#include "butil/processor.h"
+#include "butil/time.h"
 #include "brpc/errno.pb.h"
 #include "brpc/event_dispatcher.h"
 #include "brpc/input_messenger.h"
@@ -69,6 +71,7 @@ int (*IbvPostSrqSend)(ibv_qp*, ibv_send_wr*, ibv_send_wr**) = ibv_post_send;
 int (*IbvPostSrqRecv)(ibv_srq*, ibv_recv_wr*, ibv_recv_wr**) = ibv_post_srq_recv;
 int (*IbvPollSrqCq)(ibv_cq*, int, ibv_wc*) = ibv_poll_cq;
 int (*IbvReqNotifySrqCq)(ibv_cq*, int) = ibv_req_notify_cq;
+int64_t (*SrqMonotonicTimeNs)() = butil::monotonic_time_ns;
 
 #if defined(UNIT_TEST)
 // Test-only pause around the exit decision to exercise external Fail and
@@ -93,6 +96,8 @@ DECLARE_int32(rdma_srq_pool_grow_blocks);
 DECLARE_int32(rdma_srq_pool_growth_retry_ms);
 
 DEFINE_int32(rdma_srq_workers, 4, "SRQ workers per bthread tag in event mode");
+DEFINE_int32(rdma_srq_spin_us, 0,
+             "Idle spin time in us after a shared CQ completion (0 disables spinning)");
 DEFINE_int32(rdma_srq_window, 512, "Initial and restored virtual SRQ credit window");
 DEFINE_int32(rdma_srq_sq_size, 128, "Per-connection SQ depth in SRQ mode");
 DEFINE_int32(rdma_srq_max_sge, 4, "Maximum SGEs per SRQ-mode send");
@@ -112,17 +117,64 @@ using SocketFailure = std::function<void()>;
 
 constexpr uint32_t kControlSlots = 2;
 constexpr int kBatch = 32;
+constexpr uint64_t kMaxSpinNs = 32 * 1000;
 // Bound detached QPs, including the batch currently inside verbs.
 constexpr size_t kMaxPendingQpDestroys = 32;
 butil::atomic<size_t> g_live_connections{0};
 butil::atomic<size_t> g_live_workers{0};
 }  // namespace
 
-// Polling before and after arming must use independent results. Retirement
-// polls contribute progress but do not affect the decision to skip arming.
+// Polling before and after arming must use independent results. Only normal
+// polls contribute to full_batch. Retirement polls can still collect CQEs.
 struct PollResult {
     bool progressed{false};
     bool full_batch{false};
+    // Work published after RunPending took its snapshot needs a normal pass
+    // even when the next two CQ polls are empty.
+    bool needs_maintenance{false};
+};
+
+// One budget per event owner. Timestamp each nonempty poll before processing
+// its completions so delivery and time off CPU count against both deadlines.
+class CqSpin {
+public:
+    explicit CqSpin(int us) : _idle_ns(us > 0 ? uint64_t(us) * 1000 : 0) {}
+
+    bool enabled() const { return _idle_ns > 0; }
+    bool BeforeDeadline() const {
+        const int64_t now = SrqMonotonicTimeNs();
+        return ElapsedNs(now, _last_ns) < _idle_ns &&
+               ElapsedNs(now, _first_ns) < kMaxSpinNs;
+    }
+
+    void OnCompletion() {
+        // An earlier poll in this round may have exhausted the budget.
+        if (!enabled()) {
+            return;
+        }
+        const int64_t now = SrqMonotonicTimeNs();
+        if (!_started) {
+            _first_ns = now;
+            _started = true;
+        }
+        _last_ns = now;
+        if (ElapsedNs(now, _first_ns) >= kMaxSpinNs) {
+            // Disable extra polling for this owner. Yielding here could run
+            // a just-woken QP destroyer on the CQ owner's pthread.
+            _idle_ns = 0;
+        }
+    }
+
+private:
+    // Subtract after conversion so even a span across zero fits in uint64_t.
+    static uint64_t ElapsedNs(int64_t now, int64_t start) {
+        return static_cast<uint64_t>(now) - static_cast<uint64_t>(start);
+    }
+
+    uint64_t _idle_ns;
+    int64_t _first_ns{0};
+    int64_t _last_ns{0};
+    bool _started{false};
 };
 
 // Accumulate actions across all passes of one RunEvent or Stop. Keep
@@ -135,6 +187,8 @@ struct RoundEffects {
     std::vector<SocketFailure> failures;
     butil::IOBuf released;
     bool wake_destroy{false};
+    bool cq_activity{false};
+    CqSpin* spin{nullptr};
 
     static void Deduplicate(std::vector<ConnectionPtr>& connections) {
         std::sort(connections.begin(), connections.end());
@@ -379,7 +433,9 @@ friend bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker,
     }
 
     static void* RunEvent(void* arg);
-    PollResult ProgressLocked(RoundEffects& effects);
+    void RunEventLoop(int spin_us);
+    bool RearmCqs();
+    PollResult ProgressLocked(RoundEffects& effects, bool probe = false);
     void DetachEvents();
     void FinishRound(RoundEffects& effects);
     void DispatchFailure(SocketFailure failure);
@@ -616,6 +672,8 @@ bool ValidateSrqOptions() {
                  "rdma_srq_window", FLAGS_rdma_srq_window, "[4, 65535]") &&
            check(FLAGS_rdma_srq_workers > 0,
                  "rdma_srq_workers", FLAGS_rdma_srq_workers, "> 0") &&
+           check(FLAGS_rdma_srq_spin_us >= 0 && FLAGS_rdma_srq_spin_us <= 1000,
+                 "rdma_srq_spin_us", FLAGS_rdma_srq_spin_us, "[0, 1000]") &&
            check(FLAGS_rdma_srq_sq_size >= 16 && FLAGS_rdma_srq_sq_size <= 4096,
                  "rdma_srq_sq_size", FLAGS_rdma_srq_sq_size, "[16, 4096]") &&
            check(FLAGS_rdma_srq_max_sge > 0 && FLAGS_rdma_srq_max_sge <= 32,
@@ -820,7 +878,7 @@ bool InitializeSrqWorkerForTest(const std::shared_ptr<SrqWorker>& worker, ibv_cq
     }
     VersionedRefWithIdUniquePtr<SrqEventSource> source;
     CHECK_EQ(0, SrqEventSource::Address(worker->_event_source, &source));
-    return source->Add(worker->_kick_fd) == 0 &&
+    return source->Add(worker->_kick_fd) == 0 && source->Add(pool->growth_fd()) == 0 &&
         IbvReqNotifySrqCq(tx, 0) == 0 && IbvReqNotifySrqCq(rx, 0) == 0;
 }
 
@@ -1137,6 +1195,10 @@ PollResult SrqWorker::Poll(bool receive, RoundEffects& round) {
         return {};
     }
 
+    if (count > 0 && round.spin != nullptr) {
+        round.cq_activity = true;
+        round.spin->OnCompletion();
+    }
     uint32_t released = 0;
     for (int i = 0; i < count; ++i) {
         if (receive) {
@@ -1388,18 +1450,37 @@ void SrqWorker::ConsumeEvents() {
     }
 }
 
-PollResult SrqWorker::ProgressLocked(RoundEffects& round) {
+bool SrqWorker::RearmCqs() {
+    for (ibv_cq* cq : {_tx_cq, _rx_cq}) {
+        const int rc = IbvReqNotifySrqCq(cq, 0);
+        if (rc != 0) {
+            LOG(ERROR) << "Fail to arm " << (cq == _tx_cq ? "TX" : "RX")
+                       << " CQ for SRQ worker=" << this << ", rc=" << rc
+                       << ": " << berror(rc);
+            return false;
+        }
+    }
+    return true;
+}
+
+PollResult SrqWorker::ProgressLocked(RoundEffects& round, bool probe) {
     const auto sent = Poll(false, round);
     const auto received = Poll(true, round);
     PollResult result{sent.progressed || received.progressed,
                       sent.full_batch || received.full_batch};
+    // An empty speculative poll cannot unblock resource waiters. Leave
+    // refill and command processing to a hit or the next normal pass.
+    if (probe && !result.progressed) {
+        return result;
+    }
     // Refill before sending grants or retiring QPs. Even an empty poll
     // must retry returned blocks or completed growth.
     Refill();
     if (!broken()) {
         const size_t first = round.retiring.size();
-        result.progressed |= RunPending(round);
-        result.progressed |= RetireConnections(round, first);
+        result.needs_maintenance = RunPending(round);
+        result.needs_maintenance |= RetireConnections(round, first);
+        result.progressed |= result.needs_maintenance;
     }
     return result;
 }
@@ -1425,7 +1506,8 @@ void SrqWorker::OnEvent(const bthread_attr_t& thread_attr) {
                    << ", rc=" << rc << ": " << berror(rc) << ", running inline";
         // Retain event ownership and let the normal loop perform the exit
         // handoff, including notifications published during this fallback.
-        RunEvent(task.release());
+        // The fallback may run on the event dispatcher itself.
+        RunEventLoop(0);
         return;
     }
     task.release();
@@ -1434,88 +1516,107 @@ void SrqWorker::OnEvent(const bthread_attr_t& thread_attr) {
 void* SrqWorker::RunEvent(void* arg) {
     std::unique_ptr<std::shared_ptr<SrqWorker>> task(
         static_cast<std::shared_ptr<SrqWorker>*>(arg));
-    SrqWorker* worker = task->get();
+    (*task)->RunEventLoop(FLAGS_rdma_srq_spin_us);
+    return nullptr;
+}
+
+void SrqWorker::RunEventLoop(int spin_us) {
+    CqSpin spin(spin_us);
+    bool can_spin = false;
+    uint64_t events = 0;
     for (;;) {
-        uint64_t events = worker->_events.load(butil::memory_order_acquire);
         bool more = false;
         bool stopped = false;
         {
             // Drop this round's references after unlocking and before handing
             // event ownership to the next task.
             RoundEffects round;
-            std::unique_lock<bthread::Mutex> owner(worker->_progress_mutex);
-            bool skipped_arm = false;
-            if (!worker->broken()) {
-                worker->ConsumeEvents();
-                DrainEventFd(worker->_kick_fd);
-                DrainEventFd(worker->_pool->growth_fd());
-                skipped_arm = worker->ProgressLocked(round).full_batch;
-            }
-            if (!worker->broken()) {
-                // Full normal batches keep this owner running. Recheck without
-                // arming, preserving two progress passes per lock hold and the
-                // same unlocked delivery and writer-wakeup cadence.
-                ibv_cq* cq = worker->_tx_cq;
-                int rc = 0;
-                if (!skipped_arm) {
-                    // Arm both CQs before the final recheck. A new CQE must
-                    // either be observed there or leave a notification.
-                    rc = IbvReqNotifySrqCq(cq, 0);
-                    if (rc == 0) {
-                        cq = worker->_rx_cq;
-                        rc = IbvReqNotifySrqCq(cq, 0);
-                    }
+            round.spin = spin.enabled() ? &spin : nullptr;
+            std::unique_lock<bthread::Mutex> owner(_progress_mutex, std::defer_lock);
+            // Compare with the last drained generation. A new notification,
+            // contention or timeout requires a full event pass before exit.
+            while (can_spin && !broken() && spin.BeforeDeadline() &&
+                   _events.load(butil::memory_order_acquire) == events &&
+                   owner.try_lock()) {
+                if (broken() || ProgressLocked(round, true).progressed) {
+                    break;
                 }
-                if (rc != 0) {
-                    LOG(ERROR) << "Fail to arm " << (cq == worker->_tx_cq ? "TX" : "RX")
-                               << " CQ for SRQ worker=" << worker << ", rc=" << rc
-                               << ": " << berror(rc);
-                    worker->MarkBroken();
+                owner.unlock();
+                cpu_relax();
+            }
+
+            // A probe hit already ran the first pass. Keep the normal two
+            // passes per lock hold and unlock before delivering the batch.
+            bool skipped_arm = owner.owns_lock();
+            if (!skipped_arm) {
+                events = _events.load(butil::memory_order_acquire);
+                owner.lock();
+                if (!broken()) {
+                    ConsumeEvents();
+                    DrainEventFd(_kick_fd);
+                    DrainEventFd(_pool->growth_fd());
+                    const auto first = ProgressLocked(round);
+                    // A full batch always keeps the owner running. Otherwise
+                    // finish a spin window with an arm and recheck.
+                    skipped_arm = first.full_batch ||
+                        (!can_spin && round.cq_activity && spin.enabled());
+                }
+            }
+            if (!broken()) {
+                // Arm both CQs before the final recheck. A new CQE must
+                // either be observed there or leave a notification.
+                if (!skipped_arm && !RearmCqs()) {
+                    MarkBroken();
                 } else {
-                    auto recheck = worker->ProgressLocked(round);
+                    const auto recheck = ProgressLocked(round);
                     // Skipping arm forbids sleeping even if this recheck is
                     // empty. Notifications are one-shot. A burst of exactly
                     // one full batch must reach an arm-and-recheck iteration
                     // before releasing ownership, or its next CQE may be lost.
                     more = skipped_arm || recheck.progressed;
+                    // A probe immediately polls both CQs, including after a
+                    // full recheck. Only work queued after the pending snapshot
+                    // (QP errors or a retirement drain) requires maintenance
+                    // even on a miss. Never delay that work for an idle spin.
+                    can_spin = more && !recheck.needs_maintenance &&
+                               round.cq_activity && spin.enabled();
                 }
             }
 #if defined(UNIT_TEST)
             // Retired-generation tasks no longer access test observers, making
             // Stop a barrier for observer removal.
-            auto stop_hook = worker->retired() ? nullptr :
+            auto stop_hook = retired() ? nullptr :
                 SrqWorkerStopHookForTest.load(butil::memory_order_acquire);
             if (stop_hook != nullptr) {
-                stop_hook(worker, false, &worker->_events, worker->_pool);
+                stop_hook(this, false, &_events, _pool);
             }
 #endif
             // Use one state snapshot for cleanup and the exit decision. A
             // second load could observe BROKEN and exit without running
             // DestroyAll.
-            State state = worker->_state.load(butil::memory_order_acquire);
+            State state = _state.load(butil::memory_order_acquire);
             stopped = state != State::RUNNING;
 #if defined(UNIT_TEST)
             if (stop_hook != nullptr) {
-                stop_hook(worker, true, &worker->_events, worker->_pool);
+                stop_hook(this, true, &_events, _pool);
             }
 #endif
             if (state == State::BROKEN) {
-                worker->ShutdownLocked(owner, round);
+                ShutdownLocked(owner, round);
             }
             owner.unlock();
-            worker->FinishRound(round);
+            FinishRound(round);
         }
         // A concurrent OnEvent before this CAS changes the snapshot and keeps
         // this owner running. After a successful CAS, OnEvent sees zero and
         // starts a new owner. A Kick not yet dispatched remains in eventfd.
         // Stopped workers have detached their event source in DestroyAll, so
         // they do not need to hand ownership back to another event task.
-        if (stopped || (!more && worker->_events.compare_exchange_strong(
+        if (stopped || (!more && _events.compare_exchange_strong(
                 events, 0, butil::memory_order_acq_rel))) {
             break;
         }
     }
-    return nullptr;
 }
 
 void SrqWorker::FinishRound(RoundEffects& round) {

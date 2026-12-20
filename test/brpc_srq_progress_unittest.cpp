@@ -19,6 +19,7 @@
 #if BRPC_WITH_RDMA
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -38,6 +39,7 @@ namespace brpc {
 namespace rdma {
 DECLARE_bool(rdma_recv_zerocopy);
 DECLARE_int32(rdma_srq_inline_size);
+DECLARE_int32(rdma_srq_spin_us);
 extern ibv_mr* (*IbvRegMr)(ibv_pd*, void*, size_t, int);
 extern int (*IbvDeregMr)(ibv_mr*);
 extern ibv_qp* (*IbvCreateQp)(ibv_pd*, ibv_qp_init_attr*);
@@ -47,6 +49,7 @@ extern int (*IbvDestroySrq)(ibv_srq*);
 extern int (*IbvPostSrqRecv)(ibv_srq*, ibv_recv_wr*, ibv_recv_wr**);
 extern int (*IbvPollSrqCq)(ibv_cq*, int, ibv_wc*);
 extern int (*IbvReqNotifySrqCq)(ibv_cq*, int);
+extern int64_t (*SrqMonotonicTimeNs)();
 extern butil::atomic<int (*)(bool, bthread_t*, const bthread_attr_t*,
                             void* (*)(void*), void*)> SrqStartTaskHookForTest;
 extern std::shared_ptr<SrqWorker> CreateSrqWorkerForTest();
@@ -92,9 +95,15 @@ struct FakeVerbs {
     std::deque<Receive> posted;
     bool armed[2]{false, false};
     bool fail_arm{false};
+    butil::atomic<bool> fail_poll{false};
     unsigned arms[2]{0, 0};
     unsigned polls[2]{0, 0};
     unsigned completions[2]{0, 0};
+    butil::atomic<int64_t> now_ns{0};
+    butil::atomic<unsigned> clock_reads{0};
+    butil::atomic<bool> hold_clock{false};
+    std::function<void(unsigned)> on_clock;
+    std::function<void()> on_delivery;
     uint32_t next_qpn{1};
     butil::atomic<bool> reject_inline{false};
     butil::atomic<unsigned> create_calls{0};
@@ -228,6 +237,9 @@ int Arm(ibv_cq* cq, int) {
 }
 
 int Poll(ibv_cq* cq, int count, ibv_wc* wc) {
+    if (g_verbs->fail_poll.load(butil::memory_order_acquire)) {
+        return -1;
+    }
     std::lock_guard<std::mutex> lock(g_verbs->mutex);
     bool receive = cq == &g_verbs->rx;
     int index = receive ? 1 : 0;
@@ -347,6 +359,7 @@ protected:
         _post = rdma::IbvPostSrqRecv;
         _poll = rdma::IbvPollSrqCq;
         _arm = rdma::IbvReqNotifySrqCq;
+        _clock = rdma::SrqMonotonicTimeNs;
         rdma::IbvRegMr = Register;
         rdma::IbvDeregMr = Deregister;
         rdma::IbvCreateQp = CreateQp;
@@ -369,6 +382,7 @@ protected:
         _worker = rdma::CreateSrqWorkerForTest();
         auto* pool = rdma::SrqReceivePool::Create(nullptr, 8192, 128);
         ASSERT_NE(nullptr, pool);
+        _growth_fd = pool->growth_fd();
         ASSERT_TRUE(rdma::InitializeSrqWorkerForTest(
             _worker, &_verbs.tx, &_verbs.rx, &_verbs.srq, pool, 64));
         ASSERT_NO_FATAL_FAILURE(AddConnection());
@@ -376,8 +390,10 @@ protected:
     }
 
     void TearDown() override {
+        _verbs.hold_clock.store(false, butil::memory_order_release);
         rdma::SrqStartTaskHookForTest.store(nullptr, butil::memory_order_release);
         butil::MPSCQueueEnqueueHookForTest().store(nullptr, butil::memory_order_release);
+        std::weak_ptr<rdma::SrqWorker> weak_worker = _worker;
         if (_worker != nullptr) {
             rdma::StopSrqWorkerForTest(_worker);
         }
@@ -387,8 +403,11 @@ protected:
         }
         _sockets.clear();
         _worker.reset();
-        EXPECT_TRUE(WaitFor([] { return rdma::SrqReceivePool::LivePools() == 0; }));
+        EXPECT_TRUE(WaitFor([&] {
+            return weak_worker.expired() && rdma::SrqReceivePool::LivePools() == 0;
+        }));
         butil::iobuf::blockmem_deallocate = g_previous_deallocate;
+        rdma::SrqMonotonicTimeNs = _clock;
         rdma::IbvRegMr = _reg;
         rdma::IbvDeregMr = _dereg;
         rdma::IbvCreateQp = _create_qp;
@@ -399,6 +418,33 @@ protected:
         rdma::IbvPollSrqCq = _poll;
         rdma::IbvReqNotifySrqCq = _arm;
         g_verbs = nullptr;
+    }
+
+    void EnableSpin(int us = 8) {
+        rdma::FLAGS_rdma_srq_spin_us = us;
+        rdma::SrqMonotonicTimeNs = []() -> int64_t {
+            FakeVerbs& verbs = *g_verbs;
+            const unsigned read = ++verbs.clock_reads;
+            if (verbs.on_clock) {
+                verbs.on_clock(read);
+            }
+            const int64_t now = verbs.now_ns.load(butil::memory_order_relaxed);
+            if (!verbs.hold_clock.load(butil::memory_order_acquire) &&
+                now <= INT64_MAX - 1000) {
+                verbs.now_ns.store(now + 1000, butil::memory_order_relaxed);
+            }
+            return now;
+        };
+    }
+
+    void StartLiveSpin() {
+        EnableSpin();
+        _verbs.hold_clock.store(true, butil::memory_order_release);
+        ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+        ASSERT_TRUE(WaitFor([&] {
+            std::lock_guard<std::mutex> lock(_verbs.mutex);
+            return _verbs.polls[0] >= 3;
+        }));
     }
 
     void AddConnection() {
@@ -523,12 +569,15 @@ protected:
     }
 
     void CheckStopDuringCreation(bool reject_inline);
+    void CheckSpinHit(bool receive);
+    void CheckDestroyerWakeup();
     void BlockFirstDestroy(size_t connection_count, size_t index = 0);
     void CloseAndWaitForHandoff(size_t first, size_t end);
     void CheckDestroyFallbacks(unsigned expected);
 
     GFLAGS_NAMESPACE::FlagSaver _flags;
     FakeVerbs _verbs;
+    int _growth_fd{-1};
     std::shared_ptr<rdma::SrqWorker> _worker;
     std::vector<SocketUniquePtr> _sockets;
     std::vector<std::shared_ptr<rdma::SrqConnection>> _connections;
@@ -541,6 +590,7 @@ protected:
     decltype(rdma::IbvPostSrqRecv) _post{nullptr};
     decltype(rdma::IbvPollSrqCq) _poll{nullptr};
     decltype(rdma::IbvReqNotifySrqCq) _arm{nullptr};
+    decltype(rdma::SrqMonotonicTimeNs) _clock{nullptr};
 };
 
 TEST_F(RdmaSrqProgressTest, qp_creation_retry_does_not_block_cqs_or_refill) {
@@ -638,12 +688,339 @@ TEST_F(RdmaSrqProgressTest, full_rx_batch_rearms_before_sleeping) {
     CheckFullBatch(true);
 }
 
+struct SpinInterval {
+    int us;
+    unsigned polls;
+    int64_t start_ns;
+};
+
+class RdmaSrqSpinIntervalTest : public RdmaSrqProgressTest,
+                                public ::testing::WithParamInterface<SpinInterval> {};
+
+TEST_P(RdmaSrqSpinIntervalTest, single_hit_rearms_both_cqs_at_spin_limit) {
+    const auto& interval = GetParam();
+    EnableSpin(interval.us);
+    _verbs.now_ns.store(interval.start_ns, butil::memory_order_relaxed);
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 0));
+    // A window of N us adds N - 1 empty probes and an arm/recheck pair
+    // to the two initial passes. A disabled clock is never sampled.
+    EXPECT_EQ(interval.us ? interval.polls - 2 : 0u, _verbs.clock_reads.load());
+    for (int i : {0, 1}) {
+        EXPECT_EQ(interval.polls, _verbs.polls[i]);
+        EXPECT_EQ(2u, _verbs.arms[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(IdleAndOwnerLimits, RdmaSrqSpinIntervalTest,
+    ::testing::Values(SpinInterval{0, 2, 0}, SpinInterval{1, 4, 0},
+                      SpinInterval{31, 34, 0}, SpinInterval{32, 35, 0},
+                      SpinInterval{33, 35, 0}, SpinInterval{1000, 35, 0},
+                      // Adding the owner or idle limit would overflow here.
+                      SpinInterval{8, 11, INT64_MAX - 8000},
+                      SpinInterval{1000, 35, INT64_MAX - 50000}));
+
+TEST_F(RdmaSrqProgressTest, spin_budget_expires_at_zero_before_same_pass_rx) {
+    EnableSpin();
+    _verbs.now_ns.store(-32000, butil::memory_order_relaxed);
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 1) {
+            Queue(false, 1);
+        } else if (read == 2) {
+            // The second TX poll exhausts the original 32 us budget at
+            // time zero. Its paired RX poll must process data without
+            // reading the clock again. Inject it without another kick.
+            _verbs.now_ns.store(0, butil::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(_verbs.mutex);
+            _verbs.ReceiveOne();
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(2, 1));
+    EXPECT_EQ(2u, _verbs.clock_reads.load());
+    EXPECT_EQ(64u, _verbs.posted.size());
+    for (int i : {0, 1}) {
+        EXPECT_EQ(4u, _verbs.polls[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+}
+
+void RdmaSrqProgressTest::CheckSpinHit(bool receive) {
+    EnableSpin(4);
+    _verbs.on_clock = [this, receive](unsigned read) {
+        if (read == 3) {
+            // Two normal passes and one empty probe. The first CQE consumed
+            // the one-shot notification, so only the owner can see this one.
+            EXPECT_EQ(3u, _verbs.polls[0]);
+            EXPECT_EQ(1u, _verbs.arms[0]);
+            EXPECT_EQ(1u, _verbs.arms[1]);
+            Queue(receive, 1);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(receive, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(receive ? 0 : 2, receive ? 2 : 0));
+    // The hit at 3 us moves the idle deadline from 4 to 7 us. There are
+    // two passes for the hit, three more misses and an arm/recheck pair.
+    for (int i : {0, 1}) {
+        EXPECT_EQ(10u, _verbs.polls[i]);
+        EXPECT_EQ(2u, _verbs.arms[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+    if (receive) {
+        EXPECT_EQ(64u, _verbs.posted.size());
+    }
+}
+
+TEST_F(RdmaSrqProgressTest, spin_picks_up_unarmed_tx) {
+    CheckSpinHit(false);
+}
+
+TEST_F(RdmaSrqProgressTest, spin_picks_up_unarmed_rx) {
+    CheckSpinHit(true);
+}
+
+TEST_F(RdmaSrqProgressTest, short_recheck_refreshes_spin_deadline) {
+    EnableSpin(4);
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 1) {
+            // The first TX poll returned one CQE. Leave another for recheck.
+            Queue(false, 1);
+        } else if (read == 2) {
+            // The first CQE's window has expired by the time recheck hits.
+            _verbs.now_ns.store(4000, butil::memory_order_relaxed);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(2, 0));
+    // Two hits, three empty probes at 5..7 us, then arm and recheck.
+    for (int i : {0, 1}) {
+        EXPECT_EQ(7u, _verbs.polls[i]);
+        EXPECT_EQ(2u, _verbs.arms[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+}
+
+TEST_F(RdmaSrqProgressTest, spin_catches_tail_after_two_full_batches) {
+    EnableSpin(4);
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 4) {
+            // A short gap after CQEs 33..64 must not put the owner to sleep.
+            EXPECT_EQ(64u, _verbs.completions[0]);
+            EXPECT_FALSE(_verbs.armed[0]);
+            Queue(false, 1);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 64));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(65, 0));
+    EXPECT_EQ(2u, _verbs.arms[0]);
+    EXPECT_EQ(2u, _verbs.arms[1]);
+}
+
+TEST_F(RdmaSrqProgressTest, full_batch_at_spin_timeout_defers_rearm) {
+    EnableSpin(8);
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 2) {
+            // Exhaust the owner budget just as another full batch arrives.
+            _verbs.now_ns.store(32000, butil::memory_order_relaxed);
+            Queue(false, 32);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(33, 0));
+    // The full batch keeps the owner for one more round without spinning.
+    for (int i : {0, 1}) {
+        EXPECT_EQ(6u, _verbs.polls[i]);
+        EXPECT_EQ(2u, _verbs.arms[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+}
+
+TEST_F(RdmaSrqProgressTest, spin_exit_rechecks_unnotified_arrival_before_arm) {
+    EnableSpin(2);
+    rdma::IbvReqNotifySrqCq = [](ibv_cq* cq, int solicited) {
+        if (cq == &g_verbs->rx && g_verbs->arms[1] == 1) {
+            // Race the final rearm. No event can tell the owner to retry.
+            std::lock_guard<std::mutex> lock(g_verbs->mutex);
+            EXPECT_FALSE(g_verbs->armed[1]);
+            g_verbs->ReceiveOne();
+        }
+        return Arm(cq, solicited);
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(true, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(0, 2));
+    // Each hit, including the post-arm one, gets one empty probe before
+    // the next arm and recheck. The final pair must still be armed.
+    EXPECT_EQ(8u, _verbs.polls[1]);
+    EXPECT_TRUE(_verbs.armed[0]);
+    EXPECT_TRUE(_verbs.armed[1]);
+    EXPECT_EQ(64u, _verbs.posted.size());
+}
+
+TEST_F(RdmaSrqProgressTest, software_progress_without_cqes_does_not_spin) {
+    EnableSpin();
+    _connections[0]->PrepareAsyncEvent(IBV_EVENT_QP_FATAL)();
+    ASSERT_TRUE(WaitFor([&] {
+        return _verbs.destroyed_qps.load() == 1 && rdma::SrqWorkerIdleForTest(_worker.get());
+    }));
+    EXPECT_EQ(0u, _verbs.clock_reads.load());
+    EXPECT_EQ(2u, _verbs.polls[0]);
+    EXPECT_EQ(2u, _verbs.arms[0]);
+}
+
+TEST_F(RdmaSrqProgressTest, spin_deadline_includes_unlocked_delivery) {
+    EnableSpin(8);
+    _connections[0]->_delivery_enabled.store(true);
+    _verbs.on_delivery = [this] {
+        // Debug omits receive counts unless _progress_mutex is free.
+        std::ostringstream debug;
+        _connections[0]->Debug(debug);
+        EXPECT_NE(std::string::npos, debug.str().find("rdma_srq_posted="));
+        EXPECT_EQ(1u, _verbs.clock_reads.load());
+        EXPECT_EQ(2u, _verbs.polls[1]);
+        EXPECT_EQ(1u, _verbs.arms[1]);
+        _verbs.now_ns.store(8000, butil::memory_order_relaxed);
+        // Discard the prefetched input on the fake Socket without parsing.
+        _connections[0]->_closing.store(true);
+    };
+    rdma::SrqStartTaskHookForTest.store(
+        [](bool urgent, bthread_t* tid, const bthread_attr_t* attr,
+           void* (*fn)(void*), void* arg) {
+            if (!urgent || !g_verbs->completions[1]) {
+                return bthread_start_background(tid, attr, fn, arg);
+            }
+            g_verbs->on_delivery();
+            fn(arg);
+            return 0;
+        }, butil::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(Queue(true, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(0, 1));
+    EXPECT_TRUE(_connections[0]->_closing.load());
+    EXPECT_EQ(0u, _connections[0]->_delivery_events.load());
+    // Go directly from delivery to normal progress with no empty probe.
+    EXPECT_EQ(4u, _verbs.polls[0]);
+    EXPECT_EQ(4u, _verbs.polls[1]);
+    EXPECT_EQ(2u, _verbs.arms[0]);
+    EXPECT_EQ(2u, _verbs.arms[1]);
+}
+
+TEST_F(RdmaSrqProgressTest, spin_hits_cannot_extend_owner_budget) {
+    EnableSpin();
+    _verbs.on_clock = [this](unsigned read) {
+        // Replenish the CQ on every probe until the last hit at 30 us.
+        if (read <= 30 && read % 2 == 0) {
+            Queue(false, 1);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(16, 0));
+    // Sixteen hits with two passes each, one empty probe at 31 us, then
+    // normal arm and recheck at 32 us despite the idle deadline of 38 us.
+    EXPECT_EQ(33u, _verbs.clock_reads.load());
+    for (int i : {0, 1}) {
+        EXPECT_EQ(35u, _verbs.polls[i]);
+        EXPECT_EQ(2u, _verbs.arms[i]);
+        EXPECT_TRUE(_verbs.armed[i]);
+    }
+}
+
+TEST_F(RdmaSrqProgressTest, inline_event_fallback_never_spins) {
+    EnableSpin();
+    g_task_start_failures.store(0);
+    rdma::SrqStartTaskHookForTest.store(FailTaskStart, butil::memory_order_release);
+    ASSERT_NO_FATAL_FAILURE(Queue(false, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 0));
+    EXPECT_EQ(1u, g_task_start_failures.load());
+    EXPECT_EQ(0u, _verbs.clock_reads.load());
+    EXPECT_EQ(2u, _verbs.polls[0]);
+    EXPECT_EQ(2u, _verbs.polls[1]);
+}
+
 TEST_F(RdmaSrqProgressTest, retirement_refills_and_accepts_a_short_rx_poll) {
     CheckRetirement(true);
 }
 
 TEST_F(RdmaSrqProgressTest, retirement_bounds_refill_under_continuous_rx) {
     CheckRetirement(false);
+}
+
+TEST_F(RdmaSrqProgressTest, growth_notification_interrupts_spin) {
+    ASSERT_NO_FATAL_FAILURE(StartLiveSpin());
+    const uint64_t one = 1;
+    ASSERT_EQ(ssize_t(sizeof(one)), write(_growth_fd, &one, sizeof(one)));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 0));
+    EXPECT_TRUE(_verbs.armed[0]);
+    EXPECT_TRUE(_verbs.armed[1]);
+    uint64_t pending;
+    EXPECT_EQ(-1, read(_growth_fd, &pending, sizeof(pending)));
+    EXPECT_EQ(EAGAIN, errno);
+}
+
+TEST_F(RdmaSrqProgressTest, close_interrupts_spin) {
+    ASSERT_NO_FATAL_FAILURE(StartLiveSpin());
+    _connections[0]->Close();
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 0));
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroyed_qps.load() == 1; }));
+    EXPECT_TRUE(_verbs.armed[0]);
+    EXPECT_TRUE(_verbs.armed[1]);
+}
+
+TEST_F(RdmaSrqProgressTest, last_wqe_interrupts_spin_for_queued_retirement) {
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    auto waiting = _connections[1];
+    {
+        rdma::SrqConnection::PostLock lock(waiting.get());
+        waiting->_activation_stage = rdma::QpActivationStage::RTS;
+        waiting->_closing.store(true);
+        waiting->ScheduleProgressLocked(false);
+    }
+    ASSERT_NO_FATAL_FAILURE(StartLiveSpin());
+    ASSERT_EQ(0u, _verbs.destroyed_qps.load());
+    waiting->PrepareAsyncEvent(IBV_EVENT_QP_LAST_WQE_REACHED)();
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(1, 0));
+    ASSERT_TRUE(WaitFor([&] { return _verbs.destroyed_qps.load() == 1; }));
+    EXPECT_TRUE(_verbs.armed[0]);
+    EXPECT_TRUE(_verbs.armed[1]);
+}
+
+TEST_F(RdmaSrqProgressTest, retirement_error_on_recheck_progresses_before_next_probe) {
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    EnableSpin();
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 1) {
+            Queue(true, 1);
+        } else if (read == 2) {
+            // Recheck has polled RX. Retire a second QP so its drain finds
+            // a failed receive on the first QP after the pending snapshot.
+            auto* retiring = _connections[1].get();
+            rdma::SrqConnection::PostLock post(retiring);
+            retiring->RequestCloseLocked(0);
+            retiring->ScheduleProgressLocked(false);
+            std::lock_guard<std::mutex> lock(_verbs.mutex);
+            _verbs.ReceiveOne();
+            _verbs.receives.back().status = IBV_WC_WR_FLUSH_ERR;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(Queue(true, 1));
+    ASSERT_NO_FATAL_FAILURE(WaitIdle(0, 3));
+    EXPECT_TRUE(_connections[0]->_closing.load());
+    EXPECT_EQ(3u, _verbs.clock_reads.load());
+}
+
+TEST_F(RdmaSrqProgressTest, add_connection_and_stop_during_spin) {
+    ASSERT_NO_FATAL_FAILURE(StartLiveSpin());
+    ASSERT_NO_FATAL_FAILURE(AddConnection());
+    EXPECT_EQ(2u, _connections.size());
+    rdma::StopSrqWorkerForTest(_worker);
+    EXPECT_TRUE(_connections[0]->worker_retired());
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
+}
+
+TEST_F(RdmaSrqProgressTest, poll_failure_during_spin_shuts_down_worker) {
+    ASSERT_NO_FATAL_FAILURE(StartLiveSpin());
+    _verbs.fail_poll.store(true, butil::memory_order_release);
+    ASSERT_TRUE(WaitFor([&] { return _connections[0]->worker_retired(); }));
+    EXPECT_EQ(2u, _verbs.destroyed_cqs.load());
 }
 
 TEST_F(RdmaSrqProgressTest, unlinked_command_does_not_block_cqs_or_refill) {
@@ -953,7 +1330,7 @@ TEST_F(RdmaSrqProgressTest, blocked_qp_destroy_allows_progress_but_stop_waits) {
     EXPECT_EQ(0u, rdma::SrqLiveConnections());
 }
 
-TEST_F(RdmaSrqProgressTest, waking_destroyer_keeps_cq_owner_on_its_pthread) {
+void RdmaSrqProgressTest::CheckDestroyerWakeup() {
     // Leave connection 0 live. Finish the warm-up wake before letting the
     // destroyer park so the next round must wake an existing consumer.
     BUTIL_SCOPE_EXIT { _verbs.paused_destroy_qpn.store(0); };
@@ -983,6 +1360,23 @@ TEST_F(RdmaSrqProgressTest, waking_destroyer_keeps_cq_owner_on_its_pthread) {
     std::lock_guard<std::mutex> lock(_verbs.mutex);
     ASSERT_EQ(3u, _verbs.tx_poll_threads.size());
     EXPECT_EQ(_verbs.tx_poll_threads[1], _verbs.tx_poll_threads[2]);
+}
+
+TEST_F(RdmaSrqProgressTest, waking_destroyer_keeps_cq_owner_on_its_pthread) {
+    CheckDestroyerWakeup();
+}
+
+TEST_F(RdmaSrqProgressTest, spin_budget_expiry_does_not_yield_to_destroyer) {
+    EnableSpin();
+    _verbs.on_clock = [this](unsigned read) {
+        if (read == 2) {
+            // Exhaust the budget on CQEs 33..64 just before waking the
+            // blocking destroyer. CQE 65 still needs the same pthread.
+            _verbs.now_ns.store(32000, butil::memory_order_relaxed);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(CheckDestroyerWakeup());
+    EXPECT_EQ(2u, _verbs.clock_reads.load());
 }
 
 TEST_F(RdmaSrqProgressTest, shutdown_drains_destroys_before_deferred_wakeup) {
